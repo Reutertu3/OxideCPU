@@ -7,7 +7,9 @@ It sets power and thermal limits and shows detailed CPU readings.
 
 - **Driver:** the official signed PawnIO, with its installer and signed modules embedded in our exe.
   Our own driver build would need Microsoft signing; WinRing0 is blocked by Windows.
-- **Undervolting is opt-in** and separate from profiles, startup and "keep applied". See below.
+- **No undervolting.** The CPU refused a -10 mV test write (overclocking mailbox, MSR 0x150, completion
+  code 1) with Memory Integrity on. Finding out whether Windows or the BIOS blocks it means turning off
+  several Windows protections, which is not worth it, so the feature was removed.
 - **Limits reset on reboot** unless the user turns on "apply at startup".
 - **Nothing is written until Enter.** Values are range-checked, written, and read back. The previous
   register values are saved first so Restore works even after restarting the app.
@@ -32,23 +34,15 @@ over the limits.
 
 The desktop app uses egui: native Rust with GPU drawing and no WebView. GPUI was ruled out because it
 needs Microsoft's shader compiler and SDK on Windows. The look comes from OxideSend's `style.css`:
-B612 type, warm glass panels, round instruments. Its green-ended progress ramp is reversed on the
-dials, where the far end is a limit rather than "arrived".
+B612 type, warm glass panels, round instruments. Its green-ended progress ramp is reversed here,
+because the far end is a limit rather than "arrived".
 
-## Undervolting
-
-Offsets go through the overclocking mailbox (MSR 0x150), 0 to -150 mV, never positive. Intel does not
-document it; the format comes from intel-undervolt and linux-intel-undervolt, written for older chips.
-**No undervolt has succeeded on real hardware yet.** With Memory Integrity on, the test laptop answered
-reads (0 mV on both planes) but refused a -10 mV write with completion code 1. Whether the BIOS or the
-hypervisor refused it is unknown. So the code is defensive:
-
-- Under a hypervisor (Memory Integrity, Hyper-V, WSL) the app sends no voltage command at all. Only the
-  ignored test `live_undervolt` does.
-- Cores (plane 0) and cache (plane 2) get the same offset, since they share a supply. That this holds
-  for Raptor Lake is an assumption.
-- Every write is read back. If either plane fails, both go back to what they were.
-- It is never applied automatically, so a crash is always cleared by restarting.
+- **The graph is the control.** Limits are lines on the power and temperature graphs, so a limit is set
+  against what the CPU has been doing. The numbers beside them do the same from the keyboard.
+- **The limit in force is drawn over time,** because Intel/Lenovo's limit moves and usually decides.
+- **The power scale is a square root,** as on many meters: the laptop mostly runs at 10-60 W, which a
+  straight 0-180 W scale would squeeze into the bottom third.
+- **Details are optional** and replace the core bars, so everything fits the smallest window without scrolling.
 
 ## Known gaps
 

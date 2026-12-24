@@ -2,7 +2,6 @@
 use crate::config::{self, State};
 use crate::limits::*;
 use crate::pawnio::{Module, MCHBAR_MODULE, MSR_MODULE};
-use crate::voltage;
 use std::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -25,6 +24,8 @@ const POWER_UNIT: u64 = 0x606;
 const POWER_LIMIT: u64 = 0x610;
 const PKG_ENERGY: u64 = 0x611;
 const CORES_ENERGY: u64 = 0x639;
+const GRAPHICS_ENERGY: u64 = 0x641;
+const RING_STATUS: u64 = 0x621;
 const LIMIT_REASONS: u64 = 0x64F;
 const MMIO_POWER_LIMIT: u64 = 0x59A0;
 
@@ -46,6 +47,10 @@ pub struct Sample {
     pub pkg_temp: i64,
     pub pkg_watts: f64,
     pub core_watts: f64,
+    /// The built-in graphics, if it can be read.
+    pub graphics_watts: Option<f64>,
+    /// Clock of the ring that links cores and cache, if it can be read.
+    pub ring_mhz: Option<f64>,
     pub reasons: Vec<&'static str>,
     /// The limit this app sets.
     pub main: PowerLimits,
@@ -55,8 +60,6 @@ pub struct Sample {
     pub power_locked: bool,
     pub temp_locked: bool,
     pub rewrites: u32,
-    /// Voltage offset in mV, negative when undervolted. Only read while undervolting is allowed.
-    pub offset: Option<i32>,
 }
 
 impl Sample {
@@ -81,27 +84,13 @@ pub enum Cmd {
     Apply(Limits),
     Restore,
     Keep(bool),
-    /// Undervolt by this many mV.
-    Undervolt(u32),
-    /// Watch the voltage offset; turning this off also removes our undervolt.
-    AllowUndervolt(bool),
 }
 
 pub enum Event {
     Sample(Sample),
     Applied(Limits),
     Restored,
-    Undervolted(u32),
     Error(String),
-}
-
-impl voltage::Registers for Module {
-    fn read(&self, msr: u64) -> Result<u64, String> {
-        self.read_msr(msr)
-    }
-    fn write(&self, msr: u64, value: u64) -> Result<(), String> {
-        self.write_msr(msr, value)
-    }
 }
 
 pub fn check_model() -> Result<(), String> {
@@ -136,12 +125,12 @@ pub struct Cpu {
     threads: usize,
     prev: Vec<Counters>,
     prev_energy: (u32, u32, Instant),
+    prev_graphics: Option<u32>,
     state: State,
     keep: bool,
     /// Limits applied in this session, re-applied while `keep` is on.
     target: Option<Limits>,
     rewrites: u32,
-    watch_voltage: bool,
 }
 
 impl Cpu {
@@ -159,11 +148,11 @@ impl Cpu {
             threads,
             prev: vec![Counters::default(); threads],
             prev_energy: energy,
+            prev_graphics: None,
             state: config::load_state()?,
             keep: false,
             target: None,
             rewrites: 0,
-            watch_voltage: false,
         })
     }
 
@@ -187,6 +176,10 @@ impl Cpu {
         s.pkg_watts = pkg.wrapping_sub(self.prev_energy.0) as f64 * self.units.joule / secs;
         s.core_watts = cores.wrapping_sub(self.prev_energy.1) as f64 * self.units.joule / secs;
         self.prev_energy = (pkg, cores, now);
+        let graphics = self.msr.read_msr(GRAPHICS_ENERGY).ok().map(|r| r as u32);
+        s.graphics_watts = graphics.zip(self.prev_graphics).map(|(new, old)| new.wrapping_sub(old) as f64 * self.units.joule / secs);
+        self.prev_graphics = graphics;
+        s.ring_mhz = self.msr.read_msr(RING_STATUS).ok().map(|r| (r & 0x7F) as f64 * 100.0);
 
         s.pkg_temp = tj - (self.msr.read_msr(PKG_THERM)? >> 16 & 0x7F) as i64;
         s.reasons = throttle_reasons(self.msr.read_msr(LIMIT_REASONS)?);
@@ -197,9 +190,6 @@ impl Cpu {
         s.platform = self.mchbar.as_ref().and_then(|m| m.read_mmio(MMIO_POWER_LIMIT).ok()).map(|r| decode_power(r, self.units));
         s.temp_limit = decode_temp(temp_raw);
         s.rewrites = self.rewrites;
-        if self.watch_voltage {
-            s.offset = voltage::read(&self.msr).ok().map(voltage::offset);
-        }
         Ok(s)
     }
 
@@ -242,45 +232,12 @@ impl Cpu {
             power_applied: Some(new_power),
             temp_original: Some(original(temp, self.state.temp_applied, self.state.temp_original)),
             temp_applied: Some(new_temp),
-            ..self.state.clone()
         };
         config::save_state(&self.state)?;
         self.write_checked(POWER_LIMIT, new_power)?;
         self.write_checked(TEMP_TARGET, new_temp)?;
         self.target = Some(*l);
         Ok(())
-    }
-
-    fn undervolt(&mut self, mv: u32) -> Result<(), String> {
-        voltage::check(mv)?;
-        if let Some(reason) = voltage::block_reason() {
-            return Err(reason.into());
-        }
-        let current = voltage::read(&self.msr)?;
-        let want = voltage::undervolted(current, mv);
-        let previous = self.state.clone();
-        self.state.voltage_original = Some(original(current, previous.voltage_applied, previous.voltage_original));
-        self.state.voltage_applied = Some(want);
-        config::save_state(&self.state)?;
-        voltage::set(&self.msr, want).inspect_err(|_| {
-            self.state = previous;
-            let _ = config::save_state(&self.state);
-        })
-    }
-
-    fn restore_voltage(&mut self) -> Result<(), String> {
-        // If Windows has started blocking this, it took a reboot, which reset the voltage too.
-        if let (Some(words), None) = (self.state.voltage_original, voltage::block_reason()) {
-            voltage::set(&self.msr, words)?;
-        }
-        self.state.voltage_original = None;
-        self.state.voltage_applied = None;
-        config::save_state(&self.state)
-    }
-
-    fn allow_undervolt(&mut self, on: bool) -> Result<(), String> {
-        self.watch_voltage = on && voltage::block_reason().is_none();
-        if on || self.state.voltage_original.is_none() { Ok(()) } else { self.restore_voltage() }
     }
 
     fn restore(&mut self) -> Result<(), String> {
@@ -292,9 +249,10 @@ impl Cpu {
             self.write_checked(POWER_LIMIT, power)?;
             self.write_checked(TEMP_TARGET, temp)?;
         }
-        self.state = State { voltage_original: self.state.voltage_original, voltage_applied: self.state.voltage_applied, ..State::default() };
-        self.restore_voltage()
+        self.state = State::default();
+        config::save_state(&self.state)
     }
+
     /// Put the applied limits back if something else changed them.
     fn hold(&mut self) -> Result<(), String> {
         let (true, Some(l)) = (self.keep, self.target) else { return Ok(()) };
@@ -319,11 +277,6 @@ impl Cpu {
             let event = match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Apply(l)) => self.apply(&l).map(|_| Event::Applied(l)),
                 Ok(Cmd::Restore) => self.restore().map(|_| Event::Restored),
-                Ok(Cmd::Undervolt(mv)) => self.undervolt(mv).map(|_| Event::Undervolted(mv)),
-                Ok(Cmd::AllowUndervolt(on)) => match self.allow_undervolt(on) {
-                    Ok(()) => continue,
-                    Err(e) => Err(e),
-                },
                 Ok(Cmd::Keep(on)) => {
                     self.keep = on;
                     continue;
@@ -401,43 +354,5 @@ mod tests {
         println!("after: {after:#x}, temp limit {}", decode_temp(cpu.msr.read_msr(TEMP_TARGET).unwrap()));
         assert_eq!(after, power_before);
         assert!(checks.is_ok(), "limits restored, but a check failed");
-    }
-
-    /// Tries -10 mV for a few seconds, then puts the voltage back. It ignores
-    /// `voltage::block_reason`, to show what the CPU really answers. Run elevated:
-    /// `cargo test live_undervolt -- --ignored --nocapture`
-    #[test]
-    #[ignore = "writes the CPU voltage on real hardware"]
-    fn live_undervolt() {
-        const MAILBOX: u64 = 0x150;
-        let msr = Module::load(MSR_MODULE).unwrap();
-        println!("blocked by Windows: {}", voltage::block_reason().is_some());
-        let raw = |what: &str, command: u64| {
-            let sent = msr.write_msr(MAILBOX, command);
-            std::thread::sleep(Duration::from_millis(5));
-            let reply = msr.read_msr(MAILBOX).map(|v| format!("{v:#018x}"));
-            println!("{what}: sent {command:#018x} -> {sent:?}, register now {reply:?}");
-        };
-        println!("register before: {:x?}", msr.read_msr(MAILBOX));
-        raw("read cores", 0x8000_0010_0000_0000);
-        raw("read cache", 0x8000_0210_0000_0000);
-
-        match voltage::read(&msr) {
-            Ok(before) => {
-                println!("offset before: {} mV ({before:x?})", voltage::offset(before));
-                let result = voltage::set(&msr, voltage::undervolted(before, 10));
-                println!("set -10 mV: {result:?}");
-                std::thread::sleep(Duration::from_secs(3));
-                println!("offset after 3 s: {:?}", voltage::read(&msr).map(voltage::offset));
-                println!("put back: {:?}", voltage::set(&msr, before));
-                println!("offset at the end: {:?}", voltage::read(&msr).map(voltage::offset));
-            }
-            Err(e) => {
-                println!("cannot read the offset: {e}");
-                raw("write cores -10 mV", 0x8000_0011_FEC0_0000);
-                raw("read cores", 0x8000_0010_0000_0000);
-                raw("write cores 0 mV", 0x8000_0011_0000_0000);
-            }
-        }
     }
 }

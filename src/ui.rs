@@ -2,7 +2,6 @@
 use oxidecpu::cpu::{Core, Event, Sample};
 use oxidecpu::limits::Limits;
 use oxidecpu::session::Session;
-use oxidecpu::voltage::MAX_UNDERVOLT;
 use ratatui::crossterm::event::{self, Event as Input, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Paragraph, RenderDirection, Sparkline};
@@ -16,7 +15,6 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 pub struct App {
     session: Session,
     edit: Limits,
-    undervolt: u32,
     field: usize,
     sample: Option<Sample>,
     watts: VecDeque<u64>,
@@ -28,7 +26,6 @@ impl App {
     pub fn new(session: Session) -> Self {
         App {
             edit: session.profile_limits(),
-            undervolt: session.config.undervolt,
             session,
             field: 0,
             sample: None,
@@ -82,10 +79,6 @@ impl App {
                 let r = self.session.on_restored();
                 self.say(r);
             }
-            Event::Undervolted(mv) => {
-                let r = self.session.on_undervolted(mv);
-                self.say(r);
-            }
             Event::Error(e) => self.say(Err(e)),
         }
     }
@@ -93,17 +86,13 @@ impl App {
     /// Returns false to quit.
     fn on_key(&mut self, key: KeyCode, mods: KeyModifiers) -> bool {
         let step = if mods.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
-        let fields = if self.session.undervolting() { 5 } else { 4 };
         // Caps Lock must not disable the shortcuts.
         let key = if let KeyCode::Char(c) = key { KeyCode::Char(c.to_ascii_lowercase()) } else { key };
         match key {
             KeyCode::Char('q') | KeyCode::Esc => return false,
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return false,
-            KeyCode::Up => self.field = (self.field + fields - 1) % fields,
-            KeyCode::Down => self.field = (self.field + 1) % fields,
-            KeyCode::Left if self.field == 4 => self.undervolt = self.undervolt.saturating_sub(step),
-            KeyCode::Right if self.field == 4 => self.undervolt = (self.undervolt + step).min(MAX_UNDERVOLT),
-            KeyCode::Enter if self.field == 4 => self.session.undervolt(self.undervolt),
+            KeyCode::Up => self.field = (self.field + 3) % 4,
+            KeyCode::Down => self.field = (self.field + 1) % 4,
             KeyCode::Left => self.edit.adjust(self.field, false, step),
             KeyCode::Right => self.edit.adjust(self.field, true, step),
             KeyCode::Enter => self.session.apply(self.edit),
@@ -126,11 +115,6 @@ impl App {
                 let r = self.session.toggle_boot();
                 self.say(r);
             }
-            KeyCode::Char('u') => {
-                let r = self.session.toggle_undervolt();
-                self.say(r);
-                self.field = self.field.min(3);
-            }
             _ => {}
         }
         true
@@ -139,7 +123,7 @@ impl App {
     fn draw(&self, f: &mut Frame) {
         let [head, graphs, cores, limits, note, keys] = Layout::vertical([
             Constraint::Length(2), Constraint::Min(3), Constraint::Length(10),
-            Constraint::Length(if self.session.undervolting() { 7 } else { 6 }), Constraint::Length(1), Constraint::Length(2),
+            Constraint::Length(6), Constraint::Length(1), Constraint::Length(2),
         ]).areas(f.area());
 
         let Some(s) = &self.sample else {
@@ -185,23 +169,19 @@ impl App {
         let on = |b: bool| if b { "on" } else { "off" };
         f.render_widget(Paragraph::new(vec![
             Line::from(" ↑↓ select  ←→ change (Shift: 5)  Enter apply  R restore  P profile  S save  Q quit"),
-            Line::from(format!(" K keep applied: {} (rewritten {}x)   B apply at startup: {}   U undervolting: {}", on(self.session.config.keep_applied), s.rewrites, on(self.session.config.at_boot.is_some()), on(self.session.undervolting()))),
+            Line::from(format!(" K keep applied: {} (rewritten {}x)   B apply at startup: {}", on(self.session.config.keep_applied), s.rewrites, on(self.session.config.at_boot.is_some()))),
         ]).style(DIM), keys);
     }
 
     fn limit_lines(&self, s: &Sample) -> Vec<Line<'static>> {
         let e = &self.edit;
         let [pl1, pl2, tau, temp] = s.active_limits();
-        let offset = s.offset.map_or("not readable".into(), |mv| format!("{mv} mV (Enter here applies only this)"));
-        let mut rows = vec![
+        let rows = [
             ("PL1 sustained", format!("{} W", e.pl1), pl1),
             ("PL2 burst", format!("{} W", e.pl2), pl2),
             ("Tau", format!("{} s", e.tau), tau),
             ("Temp limit", format!("{}°C", e.temp), temp),
         ];
-        if self.session.undervolting() {
-            rows.push(("Undervolt", format!("-{} mV", self.undervolt), offset));
-        }
         rows.into_iter().enumerate().map(|(i, (name, want, active))| {
             let sel = i == self.field;
             Line::from(vec![
@@ -274,26 +254,6 @@ mod tests {
         for want in ["62.4 W", "Limited by: PL1", "P7", "E15", "45 W, held by Intel/Lenovo (set to 130 W)", "Temp limit", "B apply at startup: off"] {
             assert!(text.contains(want), "missing {want}");
         }
-    }
-
-    #[test]
-    fn undervolt_row_is_opt_in_and_applies_on_its_own() {
-        let (mut a, rx) = app();
-        a.on_key(KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(a.field, 3); // no fifth row by default
-        a.session.voltage_block = None;
-        a.session.config.undervolt_allowed = true;
-        a.on_key(KeyCode::Down, KeyModifiers::NONE);
-        for _ in 0..40 {
-            a.on_key(KeyCode::Right, KeyModifiers::SHIFT);
-        }
-        let mut t = Terminal::new(TestBackend::new(90, 25)).unwrap();
-        t.draw(|f| a.draw(f)).unwrap();
-        let text = t.backend().to_string();
-        assert!(text.contains("-150 mV") && text.contains("U undervolting: on"), "{text}");
-        a.on_key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Undervolt(150))));
-        assert!(rx.try_recv().is_err());
     }
 
     #[test]

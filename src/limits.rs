@@ -124,7 +124,7 @@ pub fn throttle_reasons(raw: u64) -> Vec<&'static str> {
 
 /// The value to restore later: a register still holding what we wrote keeps the
 /// saved original, anything else was set by firmware or Windows and is the new original.
-pub fn original<T: PartialEq + Copy>(current: T, applied: Option<T>, saved: Option<T>) -> T {
+pub fn original(current: u64, applied: Option<u64>, saved: Option<u64>) -> u64 {
     match saved {
         Some(s) if applied == Some(current) => s,
         _ => current,

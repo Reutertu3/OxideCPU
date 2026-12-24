@@ -1,7 +1,6 @@
 //! Settings and restore data. Kept in Program Files because the app runs elevated
 //! and non-admin programs must not be able to edit what it applies.
 use crate::limits::Limits;
-use crate::voltage::{self, Words};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -19,12 +18,9 @@ pub struct Profile {
 pub struct Config {
     pub selected: usize,
     pub keep_applied: bool,
-    /// The user turned undervolting on. Older settings files don't have this.
+    /// Show the detailed readings in the desktop app. Older settings files don't have this.
     #[serde(default)]
-    pub undervolt_allowed: bool,
-    /// Last undervolt that worked, in mV. Offered again, never applied by itself.
-    #[serde(default)]
-    pub undervolt: u32,
+    pub details: bool,
     /// Limits applied at startup; None means limits reset on reboot.
     pub at_boot: Option<Limits>,
     pub profiles: Vec<Profile>,
@@ -36,8 +32,7 @@ impl Default for Config {
         Config {
             selected: 1,
             keep_applied: false,
-            undervolt_allowed: false,
-            undervolt: 0,
+            details: false,
             at_boot: None,
             profiles: vec![p("Quiet", 30, 45, 28, 80), p("Balanced", 55, 120, 28, 90), p("Performance", 130, 170, 56, 95)],
         }
@@ -49,7 +44,6 @@ impl Config {
         if self.selected >= self.profiles.len() {
             return Err("selected profile does not exist".into());
         }
-        voltage::check(self.undervolt)?;
         self.profiles.iter().map(|p| &p.limits).chain(&self.at_boot).try_for_each(Limits::check)
     }
 }
@@ -61,8 +55,6 @@ pub struct State {
     pub power_applied: Option<u64>,
     pub temp_original: Option<u64>,
     pub temp_applied: Option<u64>,
-    pub voltage_original: Option<Words>,
-    pub voltage_applied: Option<Words>,
 }
 
 fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T, String> {
@@ -114,16 +106,19 @@ mod tests {
     }
 
     #[test]
-    fn reads_files_from_before_undervolting() {
+    fn reads_files_from_older_versions() {
         let new = toml::to_string_pretty(&Config::default()).unwrap();
-        let old: String = new.lines().filter(|l| !l.starts_with("undervolt")).map(|l| format!("{l}\n")).collect();
-        assert_ne!(new.trim(), old.trim());
-        assert_eq!(toml::from_str::<Config>(&old).unwrap(), Config::default());
+        // Neither the details switch nor the undervolt settings that have since been removed.
+        for old in ["", "undervolt_allowed = true\nundervolt = 50"] {
+            let old = new.replace("details = false", old);
+            assert_ne!(new, old);
+            assert_eq!(toml::from_str::<Config>(&old).unwrap(), Config::default());
+        }
     }
 
     #[test]
     fn rejects_unsafe_edits() {
-        assert!(Config { undervolt: 500, ..Config::default() }.check().is_err());
+        assert!(Config { selected: 3, ..Config::default() }.check().is_err());
         let at_boot = Some(Limits { pl1: 1, pl2: 1, tau: 1, temp: 10 });
         assert!(Config { at_boot, ..Config::default() }.check().is_err());
     }

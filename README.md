@@ -6,15 +6,23 @@ in two versions that share the same code and settings:
 - `oxidecpu-gui.exe`: a desktop window.
 - `oxidecpu.exe`: a terminal app. Its keys are listed at the bottom of the screen.
 
-![Desktop app: dials for temperature, power and clock, history graphs, all 24 cores, and the limit controls](docs/desktop.png)
+![Desktop app: power and temperature graphs with limit lines to drag, and a bar for each of the 24 cores](docs/desktop.png)
+
+*Show details* adds every core's numbers, and the lowest, mean and highest readings since opening:
+
+![Desktop app with details: a table of all cores and a table of readings](docs/desktop-details.png)
 
 ![Terminal app: the same readings and limits as text](docs/terminal.png)
 
-*Both screenshots show demo mode, with made-up readings.*
+*All screenshots show demo mode, with made-up readings.*
 
 Both ask for administrator rights, and offer to install the bundled PawnIO driver if it is missing.
 Only one can be open at a time. Nothing changes until you apply it, and limits reset when you restart
 unless you turn on *Apply at startup*.
+
+In the desktop app, drag a limit line or edit its number, then apply. A dashed line differs from what the
+CPU is set to now. The darker area shows what was above the limit in force, which Intel/Lenovo software can
+keep lower than yours.
 
 ## Compatibility
 
@@ -27,7 +35,7 @@ OxideCPU has been tested on one laptop, and refuses to start on any CPU other th
 | Any other Intel CPU, any AMD or ARM CPU | Not supported |
 | Windows 11 (64-bit) | Tested on Pro, build 26300 |
 | Windows 10 | Untested |
-| Secure Boot and Memory Integrity | Tested with both on. Neither has to be turned off, except Memory Integrity for undervolting |
+| Secure Boot and Memory Integrity | Tested with both on. Neither has to be turned off |
 | PawnIO driver | Tested with 2.2.0, which is bundled |
 
 What works on the tested laptop:
@@ -39,21 +47,12 @@ What works on the tested laptop:
 | Raising power above what Intel/Lenovo software allows | Not possible: a second limit applies, and the lower one wins |
 | Temperature limit | Can be set, but other software overwrites it within seconds unless *Keep limits applied* is on |
 | Apply at startup | Not yet tested across a restart |
-| Undervolting | Not working so far: a -10 mV test was refused with Memory Integrity on, and it has not been tried with it off. Experimental and off by default. Needs Memory Integrity and other Windows virtualization features off, and a BIOS that allows it |
-| BD PROCHOT, Speed Shift | Not supported |
+| Ring clock and graphics power | Shown if readable; not yet checked on the laptop |
+| Undervolting, BD PROCHOT, Speed Shift | Not supported |
 
 - **Other tuning tools:** ThrottleStop, Intel XTU and similar tools set the same limits. Don't use
   them at the same time.
 - **Games:** some anti-cheat systems are reported to object to the PawnIO driver.
-
-### Undervolting
-
-A lower voltage means less heat at the same speed, but too low a voltage freezes or crashes Windows.
-Save your work first, go down in small steps, and test each one under load. An undervolt is never
-applied by itself, not even at startup, so restarting always clears it.
-
-Memory Integrity protects Windows from malicious drivers. OxideCPU does not turn it off for you, and
-keeping it on is the safer choice.
 
 [docs/design.md](docs/design.md) explains how the limits behave and why.
 

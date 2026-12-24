@@ -20,10 +20,9 @@ pub fn start() -> (Session, Receiver<Event>) {
             }
         }
     });
-    let mut session = Session::new(Config::default(), commands);
-    session.voltage_block = None; // so the undervolt controls can be looked at too
-    (session, rx)
+    (Session::new(Config::default(), commands), rx)
 }
+
 /// Plausible readings for looking at the window without touching the CPU.
 pub fn demo_sample(t: usize) -> Sample {
     let wave = |speed: f64, shift: usize| ((t as f64 * speed + shift as f64 * 1.7).sin() + 1.0) / 2.0;
@@ -41,9 +40,10 @@ pub fn demo_sample(t: usize) -> Sample {
         core_watts: 15.0 + 14.0 * wave(0.05, 1),
         reasons: vec!["PL1"],
         main: limits(130.0, 170.0),
-        platform: Some(limits(45.0, 60.0)),
+        platform: Some(limits(if t / 90 % 2 == 0 { 60.0 } else { 45.0 }, 60.0)),
         temp_limit: 90,
-        offset: Some(0),
+        graphics_watts: Some(1.2 + wave(0.09, 2)),
+        ring_mhz: Some(3400.0 + (12.0 * wave(0.07, 3)).round() * 100.0),
         ..Sample::default()
     }
 }

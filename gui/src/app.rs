@@ -1,32 +1,51 @@
-//! The desktop window: instruments and cores on the left, limits on the right.
+//! The desktop window: two graphs whose limit lines can be dragged, and the cores below.
 use crate::theme::*;
-use eframe::egui::{self, pos2, vec2, Align2, Button, Color32, DragValue, Rect, RichText, Sense, Slider, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Button, Color32, CursorIcon, DragValue, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, UiBuilder};
 use oxidecpu::cpu::{Core, Event, Sample};
 use oxidecpu::limits::{Limits, MAX_PL1, MAX_PL2, MIN_TEMP, MIN_WATTS, TAUS, TJ_MAX};
 use oxidecpu::session::Session;
-use oxidecpu::voltage::MAX_UNDERVOLT;
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const HISTORY: usize = 300; // seconds
-const MAX_GHZ: f32 = 5.8;
+const COLUMN: f32 = 232.0; // the limit names and values
+
+/// One second of history.
+struct Point {
+    watts: f32,
+    temp: f32,
+    /// The limits in force at that moment.
+    watt_limit: f32,
+    temp_limit: f32,
+    reasons: Vec<&'static str>,
+}
+
+/// Lowest, highest and average since the window opened.
+struct Stat {
+    name: &'static str,
+    decimals: usize,
+    now: f64,
+    low: f64,
+    high: f64,
+    sum: f64,
+    count: f64,
+}
 
 pub struct App {
     session: Session,
     events: Receiver<Event>,
     edit: Limits,
-    undervolt: u32,
-    undervolt_open: bool,
     sample: Option<Sample>,
-    watts: VecDeque<f32>,
-    temps: VecDeque<f32>,
+    history: VecDeque<Point>,
+    stats: Vec<Stat>,
     toast: Option<(String, bool, Instant)>,
 }
 
 impl App {
     pub fn new(session: Session, events: Receiver<Event>) -> Self {
-        App { edit: session.profile_limits(), undervolt: session.config.undervolt, undervolt_open: false, session, events, sample: None, watts: VecDeque::new(), temps: VecDeque::new(), toast: None }
+        App { edit: session.profile_limits(), session, events, sample: None, history: VecDeque::new(), stats: Vec::new(), toast: None }
     }
 
     fn say(&mut self, r: Result<String, String>) {
@@ -39,13 +58,7 @@ impl App {
 
     fn on_event(&mut self, e: Event) {
         match e {
-            Event::Sample(s) => {
-                for (h, v) in [(&mut self.watts, s.pkg_watts as f32), (&mut self.temps, s.pkg_temp as f32)] {
-                    h.push_front(v.max(0.0));
-                    h.truncate(HISTORY);
-                }
-                self.sample = Some(s);
-            }
+            Event::Sample(s) => self.on_sample(s),
             Event::Applied(l) => {
                 let r = self.session.on_applied(l);
                 self.say(r);
@@ -54,12 +67,42 @@ impl App {
                 let r = self.session.on_restored();
                 self.say(r);
             }
-            Event::Undervolted(mv) => {
-                let r = self.session.on_undervolted(mv);
-                self.say(r);
-            }
             Event::Error(e) => self.say(Err(e)),
         }
+    }
+
+    fn on_sample(&mut self, s: Sample) {
+        self.history.push_front(Point {
+            watts: s.pkg_watts as f32,
+            temp: s.pkg_temp as f32,
+            watt_limit: sustained(&s) as f32,
+            temp_limit: s.temp_limit as f32,
+            reasons: s.reasons.clone(),
+        });
+        self.history.truncate(HISTORY);
+        let readings = [
+            ("Temperature, °C", 0, Some(s.pkg_temp as f64)),
+            ("Total power, W", 1, Some(s.pkg_watts)),
+            ("Cores, W", 1, Some(s.core_watts)),
+            ("Graphics, W", 1, s.graphics_watts),
+            ("Fastest core, GHz", 1, Some(fastest(&s) / 1000.0)),
+            ("Ring, GHz", 1, s.ring_mhz.map(|m| m / 1000.0)),
+            ("Highest voltage, V", 2, Some(volts(&s))),
+        ];
+        for (name, decimals, value) in readings {
+            let Some(now) = value else { continue };
+            match self.stats.iter_mut().find(|t| t.name == name) {
+                Some(t) => {
+                    t.now = now;
+                    t.low = t.low.min(now);
+                    t.high = t.high.max(now);
+                    t.sum += now;
+                    t.count += 1.0;
+                }
+                None => self.stats.push(Stat { name, decimals, now, low: now, high: now, sum: now, count: 1.0 }),
+            }
+        }
+        self.sample = Some(s);
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -68,194 +111,191 @@ impl App {
         }
         let window = ui.max_rect();
         background(ui.painter(), window);
-        let page = Rect::from_min_max(window.min + vec2(24.0, 18.0), window.max - vec2(24.0, 22.0));
-        let body = page.with_min_y(page.min.y + 42.0);
-        let split = page.min.x + (page.width() - 24.0) * 0.535;
+        let page = Rect::from_min_max(window.min + vec2(24.0, 16.0), window.max - vec2(24.0, 20.0));
+        let body = page.with_min_y(page.min.y + 46.0);
 
-        ui.scope_builder(UiBuilder::new().max_rect(page.with_max_y(body.min.y)), |ui| self.header(ui));
-        ui.scope_builder(UiBuilder::new().max_rect(body.with_max_x(split)), |ui| self.monitor(ui));
-        ui.scope_builder(UiBuilder::new().max_rect(body.with_min_x(split + 24.0)), |ui| self.controls(ui));
-        if self.undervolt_open {
-            self.undervolt_dialog(ui.ctx());
-        }
+        // The cores panel grows when it holds the detailed table; the graphs give up the room.
+        let spare = (body.height() - 578.0).max(0.0);
+        let open = ui.ctx().animate_bool_with_time(egui::Id::unique("details"), self.session.config.details, 0.16);
+        let height = egui::lerp(172.0 + (spare * 0.3).min(80.0)..=226.0 + (spare * 0.4).min(64.0), open);
+        let split = body.max.y - height;
+
+        self.header(ui, page.with_max_y(page.min.y + 34.0));
+        ui.scope_builder(UiBuilder::new().max_rect(body.with_max_y(split - 14.0)), |ui| self.instruments(ui));
+        ui.scope_builder(UiBuilder::new().max_rect(body.with_min_y(split)), |ui| self.cores_panel(ui));
         self.show_toast(ui, window);
     }
 
-    fn header(&self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            ui.label(RichText::new("OxideCPU").font(bold(18.0)));
-            ui.label(RichText::new("Intel Core i9-14900HX").color(MUTED));
-            let Some(s) = &self.sample else { return };
-            if s.reasons.is_empty() {
-                ui.label(RichText::new("Running freely").color(MUTED));
-            } else {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new("Limited by").color(MUTED));
-                ui.label(RichText::new(s.reasons.join(", ")).font(bold(14.0)).color(CAUTION));
-            }
-        });
-    }
-
-    fn monitor(&self, ui: &mut Ui) {
-        let Some(s) = &self.sample else {
-            ui.label(RichText::new("Reading sensors...").color(MUTED));
-            return;
-        };
-        ui.spacing_mut().item_spacing.y = 14.0;
-
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 148.0), Sense::hover());
-        let fastest = s.cores.iter().map(|c| c.mhz as f32 / 1000.0).fold(0.0, f32::max);
-        let volts = s.cores.iter().map(|c| c.volts).fold(0.0, f64::max);
-        let sustained = s.platform.map_or(s.main.pl1, |p| p.pl1.min(s.main.pl1));
-        let dials = [
-            (RUST, s.pkg_temp as f32 / s.temp_limit.max(1) as f32, s.pkg_temp.to_string(), "°C", "Temperature", format!("limit {}°C", s.temp_limit)),
-            (AMBER, s.pkg_watts as f32 / sustained.max(1.0) as f32, format!("{:.0}", s.pkg_watts), "W", "Power", format!("limit {sustained:.0} W, cores {:.0} W", s.core_watts)),
-            (OLIVE, fastest / MAX_GHZ, format!("{fastest:.1}"), "GHz", "Fastest core", format!("up to {MAX_GHZ} GHz, {volts:.2} V")),
-        ];
-        let width = row.width() / dials.len() as f32;
-        for (i, (tint, fraction, value, unit, name, detail)) in dials.into_iter().enumerate() {
-            let x = row.min.x + width * (i as f32 + 0.5);
-            dial(ui.painter(), pos2(x, row.min.y + 54.0), tint, fraction, &value, unit);
-            ui.painter().text(pos2(x, row.min.y + 116.0), Align2::CENTER_CENTER, name, bold(14.0), TEXT);
-            ui.painter().text(pos2(x, row.min.y + 135.0), Align2::CENTER_CENTER, detail, regular(12.0), MUTED);
-        }
-
-        glass().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 24.0;
-            ui.columns_const(|[left, right]| {
-                history(left, "Power", "W", &self.watts, 60.0, COMMAND);
-                history(right, "Temperature", "°C", &self.temps, 100.0, CAUTION);
-            });
-        });
-
-        glass().show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
-            let (p, e): (Vec<&Core>, Vec<&Core>) = s.cores.iter().partition(|c| !c.efficiency);
-            let (first, second) = e.split_at(e.len().min(8));
-            let rows = ((ui.available_height() - 24.0) / 8.0).clamp(18.0, 44.0);
-            ui.columns_const(|[a, b, c]| {
-                cores(a, "Performance cores", "P", 0, &p, rows);
-                cores(b, "Efficiency cores", "E", 0, first, rows);
-                cores(c, "", "E", 8, second, rows);
-            });
-        });
-    }
-
-    fn controls(&mut self, ui: &mut Ui) {
-        glass().show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Limits").font(bold(15.0)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let edited = self.edit != self.session.profile_limits();
-                    let name = &self.session.config.profiles[self.session.config.selected].name;
-                    let label = format!("Save to {name}");
-                    if edited && ui.add(quiet(&label)).clicked() {
-                        let r = self.session.save_profile(self.edit);
-                        self.say(r);
-                    }
-                });
-            });
-
-            let count = self.session.config.profiles.len();
-            let width = (ui.available_width() - 8.0 * (count - 1) as f32) / count as f32;
-            ui.horizontal(|ui| {
-                for i in 0..count {
-                    let chosen = i == self.session.config.selected;
-                    let mut b = Button::new(self.session.config.profiles[i].name.as_str()).min_size(vec2(width, 34.0)).truncate();
-                    if chosen {
-                        b = b.fill(cream(0.24)).stroke(Stroke::new(1.0, COMMAND));
-                    }
-                    if ui.add(b).clicked() {
-                        self.session.config.selected = i;
-                        self.edit = self.session.profile_limits();
-                    }
+    fn header(&mut self, ui: &mut Ui, rect: Rect) {
+        let mut left = rect.min.x;
+        ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)), |ui| {
+            for i in (0..self.session.config.profiles.len()).rev() {
+                let mut b = Button::new(self.session.config.profiles[i].name.as_str()).min_size(vec2(104.0, 32.0)).truncate();
+                if i == self.session.config.selected {
+                    b = b.fill(cream(0.24)).stroke(Stroke::new(1.0, COMMAND));
                 }
-            });
-            ui.add_space(4.0);
-
-            let active = self.sample.as_ref().map(Sample::active_limits).unwrap_or_default();
-            let e = &mut self.edit;
-            if limit(ui, "Sustained power (PL1)", " W", &mut e.pl1, MIN_WATTS..=MAX_PL1, &active[0]) {
-                e.follow(0);
+                if ui.add(b).clicked() {
+                    self.session.config.selected = i;
+                    self.edit = self.session.profile_limits();
+                }
             }
-            if limit(ui, "Burst power (PL2)", " W", &mut e.pl2, MIN_WATTS..=MAX_PL2, &active[1]) {
+            if self.edit != self.session.profile_limits() {
+                let label = format!("Save to {}", self.session.config.profiles[self.session.config.selected].name);
+                if ui.add(quiet(&label)).clicked() {
+                    let r = self.session.save_profile(self.edit);
+                    self.say(r);
+                }
+            }
+            left = ui.min_rect().min.x;
+        });
+        let rest = rect.with_max_x(left - 12.0);
+        ui.scope_builder(UiBuilder::new().max_rect(rest).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.label(RichText::new("OxideCPU").font(bold(18.0)));
+            ui.add_space(8.0);
+            let Some(s) = &self.sample else { return };
+            let (text, color) = match s.reasons.is_empty() {
+                true => ("Running freely".to_string(), MUTED),
+                false => (format!("Limited by {}", s.reasons.join(", ")), CAUTION),
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+        });
+    }
+
+    /// Dial, graph and limits side by side, once for power and once for temperature.
+    fn instruments(&mut self, ui: &mut Ui) {
+        glass().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            let area = ui.max_rect();
+            let Some(s) = &self.sample else {
+                ui.label(RichText::new("Reading sensors...").color(MUTED));
+                return;
+            };
+            let graphs = area.with_max_y(area.max.y - 50.0);
+            let (power, temperature) = graphs.split_top_bottom_at_y(graphs.min.y + (graphs.height() - 12.0) * 0.57);
+            let temperature = temperature.with_min_y(temperature.min.y + 12.0);
+            let active = s.active_limits();
+            let e = &mut self.edit;
+
+            let limit = sustained(s);
+            dial(ui.painter(), power.left_center() + vec2(54.0, 6.0), AMBER, (s.pkg_watts / limit.max(1.0)) as f32, &format!("{:.0}", s.pkg_watts), "W");
+            let graph = Graph::power(power);
+            graph.draw(ui, "Power", "W", &self.history, |p| (p.watts, p.watt_limit), COMMAND);
+            let y = apart(graph.y(e.pl2 as f32), graph.y(e.pl1 as f32));
+            if graph.line(ui, "PL2", y.0, &mut e.pl2, MIN_WATTS..=MAX_PL2, s.main.pl2) {
                 e.follow(1);
             }
-            tau(ui, &mut e.tau, &active[2]);
-            limit(ui, "Temperature limit", "°C", &mut e.temp, MIN_TEMP..=TJ_MAX, &active[3]);
-            ui.add_space(4.0);
-
-            ui.horizontal(|ui| {
-                if ui.add(primary("Apply")).clicked() {
-                    self.session.apply(self.edit);
+            if graph.line(ui, "PL1", y.1, &mut e.pl1, MIN_WATTS..=MAX_PL1, s.main.pl1) {
+                e.follow(0);
+            }
+            ui.scope_builder(UiBuilder::new().max_rect(power.with_min_x(power.max.x - COLUMN)), |ui| {
+                spread(ui, 3);
+                if number(ui, "Burst (PL2)", " W", &mut e.pl2, MIN_WATTS..=MAX_PL2, &active[1]) {
+                    e.follow(1);
                 }
-                if ui.add(Button::new("Restore originals").min_size(vec2(0.0, 36.0))).clicked() {
-                    self.session.restore();
+                if number(ui, "Sustained (PL1)", " W", &mut e.pl1, MIN_WATTS..=MAX_PL1, &active[0]) {
+                    e.follow(0);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(quiet("Undervolt...")).clicked() {
-                        self.undervolt_open = true;
-                    }
+                row(ui, "Burst lasts (Tau)", &active[2], |ui| {
+                    egui::ComboBox::from_id_salt("tau").width(76.0).selected_text(format!("{} s", e.tau)).show_ui(ui, |ui| {
+                        for t in TAUS {
+                            ui.selectable_value(&mut e.tau, t, format!("{t} s"));
+                        }
+                    });
                 });
             });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
 
-            let rewrites = self.sample.as_ref().map_or(0, |s| s.rewrites);
+            dial(ui.painter(), temperature.left_center() + vec2(54.0, 6.0), RUST, s.pkg_temp as f32 / s.temp_limit.max(1) as f32, &s.pkg_temp.to_string(), "°C");
+            let graph = Graph::temperature(temperature);
+            graph.draw(ui, "Temperature", "°C", &self.history, |p| (p.temp, p.temp_limit), CAUTION);
+            graph.line(ui, "Limit", graph.y(e.temp as f32), &mut e.temp, MIN_TEMP..=TJ_MAX, s.temp_limit as f64);
+            ui.scope_builder(UiBuilder::new().max_rect(temperature.with_min_x(temperature.max.x - COLUMN)), |ui| {
+                spread(ui, 1);
+                number(ui, "Temperature limit", "°C", &mut e.temp, MIN_TEMP..=TJ_MAX, &active[3]);
+            });
+
+            let rewrites = s.rewrites;
+            let commands = area.with_min_y(area.max.y - 36.0);
+            ui.scope_builder(UiBuilder::new().max_rect(commands).layout(Layout::left_to_right(Align::Center)), |ui| self.commands(ui, rewrites));
+        });
+    }
+
+    fn commands(&mut self, ui: &mut Ui, rewrites: u32) {
+        if ui.add(primary("Apply")).clicked() {
+            self.session.apply(self.edit);
+        }
+        if ui.add(Button::new("Restore originals").min_size(vec2(0.0, 36.0))).clicked() {
+            self.session.restore();
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let area = ui.max_rect();
+            let half = |i: f32| Rect::from_min_size(pos2(area.max.x - 504.0 + 256.0 * i, area.min.y), vec2(248.0, area.height()));
             let detail = match rewrites {
-                0 => "While open, undo changes by other software".to_string(),
-                n => format!("Undid {n} changes by other software"),
+                0 => "Undo changes by other software".to_string(),
+                n => format!("Undid {n} changes so far"),
             };
-            if option(ui, self.session.config.keep_applied, "Keep limits applied", &detail) {
+            if option(ui, half(0.0), self.session.config.keep_applied, "Keep limits applied", &detail) {
                 let r = self.session.toggle_keep();
                 self.say(r);
             }
-            ui.add_space(4.0);
-            if option(ui, self.session.config.at_boot.is_some(), "Apply at startup", "Otherwise limits reset when you restart") {
+            if option(ui, half(1.0), self.session.config.at_boot.is_some(), "Apply at startup", "Or limits reset on restart") {
                 let r = self.session.toggle_boot();
                 self.say(r);
             }
         });
     }
 
-    fn undervolt_dialog(&mut self, ctx: &egui::Context) {
-        // Over the page's own glass, so it needs more body to stay readable.
-        let frame = glass().fill(Color32::from_rgb(42, 41, 34)).inner_margin(24);
-        let modal = egui::Modal::new(egui::Id::unique("undervolt")).frame(frame).show(ctx, |ui| {
-            ui.set_width(400.0);
-            ui.spacing_mut().item_spacing.y = 10.0;
-            ui.label(RichText::new("Undervolt").font(bold(15.0)));
-            ui.label(RichText::new("A lower voltage means less heat at the same speed. Too low and Windows freezes or crashes, so save your work, go down in small steps, and test each one under load.").color(MUTED));
-            if let Some(reason) = self.session.voltage_block {
-                ui.label(RichText::new("Not available right now").font(bold(14.0)).color(CAUTION));
-                ui.label(reason);
+    fn cores_panel(&mut self, ui: &mut Ui) {
+        glass().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            let area = ui.max_rect();
+            ui.shrink_clip_rect(area.expand2(vec2(4.0, 8.0)));
+            let details = self.session.config.details;
+            let head = area.with_max_y(area.min.y + 24.0);
+            let label = if details { "Hide details" } else { "Show details" };
+            ui.scope_builder(UiBuilder::new().max_rect(head).layout(Layout::right_to_left(Align::Center)), |ui| {
+                ui.spacing_mut().button_padding = vec2(10.0, 3.0);
+                if ui.add(Button::new(label)).clicked() {
+                    self.session.toggle_details();
+                }
+            });
+            let Some(s) = &self.sample else { return };
+            ui.scope_builder(UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.label(RichText::new("Intel Core i9-14900HX").font(bold(14.0)));
+                ui.label(format!("{:.1} GHz at {:.2} V", fastest(s) / 1000.0, volts(s)));
+                if !details {
+                    ui.label(RichText::new("Bar height is load, color is heat").font(regular(12.0)).color(MUTED));
+                }
+            });
+            let content = area.with_min_y(head.max.y + 8.0);
+            if details {
+                let (cores, readings) = content.split_left_right_at_x(content.max.x - 336.0);
+                table(ui, cores.with_max_x(cores.max.x - 28.0), &s.cores);
+                self.readings(ui, readings);
             } else {
-                if option(ui, self.session.config.undervolt_allowed, "Allow undervolting", "Turning this off removes the undervolt") {
-                    let r = self.session.toggle_undervolt();
-                    self.say(r);
-                }
-                if self.session.undervolting() {
-                    let now = match self.sample.as_ref().and_then(|s| s.offset) {
-                        Some(mv) => format!("{mv} mV"),
-                        None => "not readable, probably locked by the BIOS".into(),
-                    };
-                    limit(ui, "Lower the voltage of cores and cache by", " mV", &mut self.undervolt, 0..=MAX_UNDERVOLT, &now);
-                    ui.label(RichText::new("It is never applied by itself. If Windows crashes, restarting resets it.").color(MUTED));
-                }
+                strip(ui, content, s);
             }
-            ui.horizontal(|ui| {
-                if self.session.undervolting() && ui.add(primary("Apply undervolt")).clicked() {
-                    self.session.undervolt(self.undervolt);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(Button::new("Close").min_size(vec2(0.0, 36.0))).clicked()).inner
-            }).inner
         });
-        if modal.inner || modal.should_close() {
-            self.undervolt_open = false;
+    }
+
+    fn readings(&self, ui: &Ui, area: Rect) {
+        let line = area.height() / 9.0;
+        let text = |x: f32, row: f32, align, s: String, color| {
+            ui.painter().text(pos2(x, area.min.y + line * (row + 0.5)), align, s, regular(12.0), color);
+        };
+        let column = |i: usize| area.max.x - 48.0 * (3 - i) as f32;
+        text(area.min.x, 0.0, Align2::LEFT_CENTER, "Since opening".into(), MUTED);
+        for (i, name) in ["now", "low", "mean", "high"].into_iter().enumerate() {
+            text(column(i), 0.0, Align2::RIGHT_CENTER, name.into(), MUTED);
         }
+        for (r, t) in self.stats.iter().enumerate() {
+            let row = r as f32 + 1.0;
+            text(area.min.x, row, Align2::LEFT_CENTER, t.name.into(), MUTED);
+            for (i, v) in [t.now, t.low, t.sum / t.count, t.high].into_iter().enumerate() {
+                text(column(i), row, Align2::RIGHT_CENTER, format!("{v:.*}", t.decimals), TEXT);
+            }
+        }
+        text(area.min.x, 8.0, Align2::LEFT_CENTER, limited(&self.history), CAUTION);
     }
 
     fn show_toast(&mut self, ui: &Ui, window: Rect) {
@@ -280,6 +320,151 @@ impl eframe::App for App {
     }
 }
 
+/// The sustained power limit that counts: the lower of ours and Intel/Lenovo's.
+fn sustained(s: &Sample) -> f64 {
+    s.platform.map_or(s.main.pl1, |p| p.pl1.min(s.main.pl1))
+}
+
+fn fastest(s: &Sample) -> f64 {
+    s.cores.iter().map(|c| c.mhz).fold(0.0, f64::max)
+}
+
+fn volts(s: &Sample) -> f64 {
+    s.cores.iter().map(|c| c.volts).fold(0.0, f64::max)
+}
+
+/// What held the CPU back most often in the recorded history.
+fn limited(history: &VecDeque<Point>) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for reason in history.iter().flat_map(|p| &p.reasons) {
+        match counts.iter_mut().find(|c| c.0 == *reason) {
+            Some(c) => c.1 += 1,
+            None => counts.push((reason, 1)),
+        }
+    }
+    if counts.is_empty() {
+        return "Not limited in the last 5 min".into();
+    }
+    counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let top: Vec<String> = counts.iter().take(2).map(|(name, n)| format!("{name} {:.0}%", 100.0 * *n as f32 / history.len() as f32)).collect();
+    format!("Limited, last 5 min: {}", top.join(", "))
+}
+
+/// The last five minutes of one reading, newest on the right.
+struct Graph {
+    plot: Rect,
+    /// Lowest and highest value on the scale.
+    range: (f32, f32),
+    /// Spread out the low end, where this laptop spends its time.
+    root: bool,
+    ticks: &'static [u32],
+}
+
+impl Graph {
+    fn plot(row: Rect) -> Rect {
+        // Left: the dial and the scale. Right: the handles and the limits. Top: the title.
+        Rect::from_min_max(row.min + vec2(146.0, 20.0), row.max - vec2(COLUMN + 72.0, 4.0))
+    }
+    fn power(row: Rect) -> Self {
+        Graph { plot: Self::plot(row), range: (0.0, 180.0), root: true, ticks: &[10, 25, 50, 100, 170] }
+    }
+    fn temperature(row: Rect) -> Self {
+        Graph { plot: Self::plot(row), range: (30.0, 102.0), root: false, ticks: &[40, 60, 80, 100] }
+    }
+
+    fn y(&self, value: f32) -> f32 {
+        let t = ((value - self.range.0) / (self.range.1 - self.range.0)).clamp(0.0, 1.0);
+        self.plot.max.y - self.plot.height() * if self.root { t.sqrt() } else { t }
+    }
+    fn value(&self, y: f32) -> f32 {
+        let t = ((self.plot.max.y - y) / self.plot.height()).clamp(0.0, 1.0);
+        self.range.0 + (self.range.1 - self.range.0) * if self.root { t * t } else { t }
+    }
+    fn x(&self, age: usize) -> f32 {
+        self.plot.max.x - self.plot.width() * age as f32 / (HISTORY - 1) as f32
+    }
+
+    fn draw(&self, ui: &Ui, name: &str, unit: &str, history: &VecDeque<Point>, get: impl Fn(&Point) -> (f32, f32), color: Color32) {
+        let painter = ui.painter();
+        let plot = self.plot;
+        painter.rect_filled(plot, 4, cream(0.075));
+
+        // Out of reach: everything above the limit that was in force at the time.
+        let limits: Vec<f32> = history.iter().map(|p| self.y(get(p).1)).collect();
+        let mut start = 0;
+        for i in 1..=limits.len() {
+            if i < limits.len() && limits[i] == limits[start] {
+                continue;
+            }
+            let (left, right) = (self.x(i.min(limits.len() - 1)), self.x(start));
+            painter.rect_filled(Rect::from_x_y_ranges(left..=right, plot.min.y..=limits[start]), 0, Color32::from_rgba_unmultiplied(20, 20, 16, 190));
+            painter.hline(left..=right, limits[start], Stroke::new(1.0, cream(0.55)));
+            start = i;
+        }
+        for &t in self.ticks {
+            let y = self.y(t as f32);
+            painter.hline(plot.x_range(), y, Stroke::new(1.0, cream(0.09)));
+            painter.text(pos2(plot.min.x - 8.0, y), Align2::RIGHT_CENTER, t.to_string(), regular(11.0), MUTED);
+        }
+        let at = |i: usize| pos2(self.x(i), self.y(get(&history[i]).0));
+        if history.len() > 1 {
+            painter.line((0..history.len()).map(at).collect(), Stroke::new(2.0, color));
+        }
+
+        let response = ui.interact(plot, egui::Id::unique(("graph", name)), Sense::hover());
+        let hovered = response.hover_pos().map(|p| ((plot.max.x - p.x) / plot.width() * (HISTORY - 1) as f32).round().max(0.0) as usize).filter(|i| *i < history.len());
+        let note = match hovered {
+            Some(i) => {
+                painter.vline(self.x(i), plot.y_range(), Stroke::new(1.0, cream(0.42)));
+                painter.circle(at(i), 4.0, color, Stroke::new(2.0, SURFACE));
+                let (value, limit) = get(&history[i]);
+                format!("{i} s ago: {value:.0} {unit}, limit {limit:.0} {unit}")
+            }
+            None => "Last 5 min, darker above the limit".into(),
+        };
+        painter.text(plot.left_top() - vec2(0.0, 5.0), Align2::LEFT_BOTTOM, name, bold(13.0), TEXT);
+        painter.text(plot.right_top() - vec2(0.0, 5.0), Align2::RIGHT_BOTTOM, note, regular(12.0), MUTED);
+    }
+
+    /// A limit to drag: dashed while it differs from what the CPU has now. `tag` is where its handle goes.
+    fn line(&self, ui: &Ui, name: &str, tag: f32, value: &mut u32, range: RangeInclusive<u32>, current: f64) -> bool {
+        let y = self.y(*value as f32);
+        let handle = Rect::from_center_size(pos2(self.plot.max.x + 32.0, tag), vec2(44.0, 20.0));
+        let id = egui::Id::unique(("limit", name));
+        let line = ui.interact(Rect::from_x_y_ranges(self.plot.x_range(), y - 5.0..=y + 5.0), id.with("line"), Sense::drag());
+        let grip = ui.interact(handle, id, Sense::drag());
+        let held = [&line, &grip].into_iter().find(|r| r.dragged());
+        let mut changed = false;
+        if let Some(p) = held.and_then(|r| r.interact_pointer_pos()) {
+            let new = (self.value(p.y).round() as u32).clamp(*range.start(), *range.end());
+            changed = new != *value;
+            *value = new;
+        }
+
+        let lit = held.is_some() || line.hovered() || grip.hovered();
+        let stroke = Stroke::new(if lit { 2.5 } else { 1.5 }, if lit { TEXT } else { COMMAND });
+        let ends = [pos2(self.plot.min.x, y), pos2(self.plot.max.x, y)];
+        if (current - *value as f64).abs() < 0.5 {
+            ui.painter().line_segment(ends, stroke);
+        } else {
+            ui.painter().extend(Shape::dashed_line(&ends, stroke, 7.0, 5.0));
+        }
+        ui.painter().line_segment([ends[1], handle.left_center()], stroke);
+        ui.painter().rect(handle, 5, COMMAND_FILL, Stroke::new(1.0, stroke.color), egui::StrokeKind::Inside);
+        ui.painter().text(handle.center(), Align2::CENTER_CENTER, name, bold(12.0), TEXT);
+        for r in [line, grip] {
+            r.on_hover_cursor(CursorIcon::ResizeVertical);
+        }
+        changed
+    }
+}
+
+/// Handle positions for an upper and a lower line, kept from covering each other.
+fn apart(upper: f32, lower: f32) -> (f32, f32) {
+    let push = ((23.0 - (lower - upper)) / 2.0).max(0.0);
+    (upper - push, lower + push)
+}
+
 fn primary(label: &str) -> Button<'_> {
     Button::new(RichText::new(label).font(bold(14.0))).fill(COMMAND_FILL).stroke(Stroke::new(1.0, COMMAND)).min_size(vec2(110.0, 36.0))
 }
@@ -288,102 +473,104 @@ fn quiet(label: &str) -> Button<'_> {
     Button::new(RichText::new(label).color(MUTED)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)
 }
 
-/// Name and editable value, then a slider, then what is really in force.
-fn row(ui: &mut Ui, name: &str, active: &str, value: impl FnOnce(&mut Ui) -> bool, slider: impl FnOnce(&mut Ui) -> bool) -> bool {
+const ROW: f32 = 42.0;
+
+/// Space limit rows evenly over the height of their graph.
+fn spread(ui: &mut Ui, rows: usize) {
+    let gap = ((ui.available_height() - ROW * rows as f32) / rows as f32).max(0.0);
+    ui.spacing_mut().item_spacing.y = gap;
+    ui.add_space(gap / 2.0);
+}
+
+/// A limit's name and its editable value, with what is really in force underneath.
+fn row(ui: &mut Ui, name: &str, active: &str, value: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let top = rect.with_max_y(rect.min.y + 26.0);
+    ui.painter().text(top.left_center(), Align2::LEFT_CENTER, name, regular(14.0), TEXT);
+    // Children of their own, so they don't move the place where the next row goes.
+    let mut field = ui.new_child(UiBuilder::new().max_rect(top).layout(Layout::right_to_left(Align::Center)));
+    field.spacing_mut().button_padding = vec2(8.0, 2.0);
+    field.spacing_mut().interact_size = vec2(64.0, 24.0);
+    value(&mut field);
+    let short = active.split(" (").next().unwrap_or(active);
+    let mut note = ui.new_child(UiBuilder::new().max_rect(rect.with_min_y(top.max.y)));
+    let label = egui::Label::new(RichText::new(format!("Now {short}")).font(regular(12.0)).color(MUTED)).truncate().sense(Sense::hover());
+    note.add(label).on_hover_text(format!("Now {active}"));
+}
+
+fn number(ui: &mut Ui, name: &str, unit: &str, v: &mut u32, range: RangeInclusive<u32>, active: &str) -> bool {
     let mut changed = false;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-        ui.horizontal(|ui| {
-            ui.label(name);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| changed |= value(ui));
-        });
-        ui.spacing_mut().slider_width = ui.available_width();
-        ui.spacing_mut().interact_size.y = 22.0;
-        ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(0x55, 0x52, 0x46);
-        ui.visuals_mut().widgets.hovered.bg_fill = TEXT;
-        ui.visuals_mut().widgets.active.bg_fill = TEXT;
-        changed |= slider(ui);
-        ui.label(RichText::new(format!("Now {active}")).font(regular(12.0)).color(MUTED));
-    });
+    row(ui, name, active, |ui| changed = ui.add(DragValue::new(v).range(range).suffix(unit).speed(0.3)).changed());
     changed
 }
 
-fn limit(ui: &mut Ui, name: &str, unit: &str, v: &mut u32, range: std::ops::RangeInclusive<u32>, active: &str) -> bool {
-    let mut typed = *v;
-    let mut slid = *v;
-    let changed = row(ui, name, active,
-        |ui| ui.add(DragValue::new(&mut typed).range(range.clone()).suffix(unit).speed(0.3)).changed(),
-        |ui| ui.add(Slider::new(&mut slid, range.clone()).show_value(false).trailing_fill(true)).changed());
-    *v = if slid != *v { slid } else { typed };
-    changed
-}
-
-fn tau(ui: &mut Ui, v: &mut u32, active: &str) {
-    let mut i = TAUS.iter().position(|t| t == v).unwrap_or(0);
-    let text = format!("{v} s");
-    row(ui, "Burst duration (Tau)", active,
-        |ui| { ui.label(text); false },
-        |ui| ui.add(Slider::new(&mut i, 0..=TAUS.len() - 1).show_value(false).trailing_fill(true)).changed());
-    *v = TAUS[i];
-}
-
-fn option(ui: &mut Ui, on: bool, name: &str, detail: &str) -> bool {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.0;
+fn option(ui: &mut Ui, rect: Rect, on: bool, name: &str, detail: &str) -> bool {
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
         let clicked = switch(ui, on, name).clicked();
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(name);
-            ui.label(RichText::new(detail).font(regular(12.0)).color(MUTED));
-        });
+        let text = |y: f32, s: &str, size, color| ui.painter().text(rect.left_center() + vec2(56.0, y), Align2::LEFT_CENTER, s, regular(size), color);
+        text(-8.0, name, 14.0, TEXT);
+        text(9.0, detail, 12.0, MUTED);
         clicked
     }).inner
 }
 
-fn cores(ui: &mut Ui, title: &str, tag: &str, first: usize, cores: &[&Core], height: f32) {
-    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().text(head.left_top(), Align2::LEFT_TOP, title, bold(13.0), TEXT);
-    for (i, c) in cores.iter().enumerate() {
-        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let y = r.center().y;
-        let text = |x: f32, align, s: String, color| ui.painter().text(pos2(x, y), align, s, regular(12.0), color);
-        text(r.min.x, Align2::LEFT_CENTER, format!("{tag}{}", first + i), MUTED);
-        text(r.max.x, Align2::RIGHT_CENTER, format!("{}°", c.temp), if c.temp >= 90 { CAUTION } else { TEXT });
-        text(r.max.x - 34.0, Align2::RIGHT_CENTER, format!("{:.1}", c.mhz / 1000.0), TEXT);
-        let bar = Rect::from_x_y_ranges(r.min.x + 28.0..=r.max.x - 62.0, y - 4.0..=y + 4.0);
-        ui.painter().rect_filled(bar, 2, field());
-        ui.painter().rect_filled(bar.with_max_x(bar.min.x + bar.width() * c.load as f32 / 100.0), 2, COMMAND);
-        response.on_hover_text(format!("{tag}{}: {:.0}% awake, {:.0} MHz, {}°C, {:.3} V", first + i, c.load, c.mhz, c.temp, c.volts));
+/// Calm at 45°C, hot at the limit. Toned down, since the bars cover a lot of the window.
+fn core_heat(temp: i64, limit: u32) -> Color32 {
+    mix(heat((temp as f32 - 45.0) / (limit as f32 - 45.0).max(1.0)), SURFACE, 0.32)
+}
+
+fn name(i: usize, c: &Core, cores: &[Core]) -> String {
+    let first = if c.efficiency { cores.iter().take_while(|c| !c.efficiency).count() } else { 0 };
+    format!("{}{}", if c.efficiency { "E" } else { "P" }, i - first)
+}
+
+/// All cores side by side; the performance cores are wider, as they are on the chip.
+fn strip(ui: &Ui, area: Rect, s: &Sample) {
+    const GAP: f32 = 24.0;
+    let units: f32 = s.cores.iter().map(|c| if c.efficiency { 1.0 } else { 1.5 }).sum();
+    let unit = (area.width() - GAP) / units.max(1.0);
+    let bars = area.with_max_y(area.max.y - 34.0);
+    let mut x = area.min.x;
+    for (i, c) in s.cores.iter().enumerate() {
+        if c.efficiency && i > 0 && !s.cores[i - 1].efficiency {
+            x += GAP;
+        }
+        let width = if c.efficiency { unit } else { unit * 1.5 };
+        let cell = Rect::from_x_y_ranges(x..=x + width, area.y_range());
+        let bar = Rect::from_x_y_ranges(x + 2.0..=x + width - 2.0, bars.y_range());
+        x += width;
+        ui.painter().rect_filled(bar, 3, field());
+        ui.painter().rect_filled(bar.with_min_y(bar.max.y - bar.height() * c.load as f32 / 100.0), 3, core_heat(c.temp, s.temp_limit));
+        let label = name(i, c, &s.cores);
+        let text = |up: f32, t: &str, color| ui.painter().text(Pos2::new(cell.center().x, area.max.y - up), Align2::CENTER_CENTER, t, regular(12.0), color);
+        text(24.0, &format!("{:.1}", c.mhz / 1000.0), TEXT);
+        text(8.0, &label, MUTED);
+        ui.interact(cell, egui::Id::unique(("core", i)), Sense::hover())
+            .on_hover_text(format!("{label}: {:.0}% awake, {:.0} MHz, {}°C, {:.3} V", c.load, c.mhz, c.temp, c.volts));
     }
 }
 
-/// One measure over the last five minutes, newest on the right. Hover to read a point.
-fn history(ui: &mut Ui, name: &str, unit: &str, data: &VecDeque<f32>, floor: f32, color: Color32) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-    let painter = ui.painter();
-    let plot = Rect::from_min_max(rect.min + vec2(0.0, 26.0), rect.max - vec2(30.0, 4.0));
-    let top = (data.iter().copied().fold(floor, f32::max) / 20.0).ceil() * 20.0;
-    let at = |i: usize| pos2(plot.max.x - plot.width() * i as f32 / (HISTORY - 1) as f32, plot.max.y - plot.height() * data[i] / top);
-    for (y, value) in [(plot.min.y, top), (plot.max.y, 0.0)] {
-        painter.hline(plot.x_range(), y, Stroke::new(1.0, cream(0.2)));
-        painter.text(pos2(rect.max.x, y), Align2::RIGHT_CENTER, format!("{value:.0}"), regular(11.0), MUTED);
-    }
-    painter.text(rect.left_top(), Align2::LEFT_TOP, name, bold(13.0), TEXT);
-    if data.len() > 1 {
-        painter.line((0..data.len()).map(at).collect(), Stroke::new(2.0, color));
-    }
-
-    let hovered = response.hover_pos().map(|p| ((plot.max.x - p.x) / plot.width() * (HISTORY - 1) as f32).round().max(0.0) as usize).filter(|i| *i < data.len());
-    let note = match hovered {
-        Some(i) => {
-            painter.vline(at(i).x, plot.y_range(), Stroke::new(1.0, cream(0.42)));
-            painter.circle(at(i), 4.0, color, Stroke::new(2.0, SURFACE));
-            format!("{:.0} {unit}, {i} s ago", data[i])
+/// Every core with all its numbers, eight to a column.
+fn table(ui: &Ui, area: Rect, cores: &[Core]) {
+    let width = (area.width() - 2.0 * 24.0) / 3.0;
+    let line = area.height() / 9.0;
+    for (block, chunk) in cores.chunks(8).enumerate() {
+        let left = area.min.x + (width + 24.0) * block as f32;
+        let text = |x: f32, row: usize, align, s: String, color| {
+            ui.painter().text(pos2(left + x, area.min.y + line * (row as f32 + 0.5)), align, s, regular(12.0), color);
+        };
+        let columns = [width * 0.42, width * 0.6, width * 0.79, width];
+        for (x, unit) in columns.into_iter().zip(["load", "GHz", "°C", "V"]) {
+            text(x, 0, Align2::RIGHT_CENTER, unit.into(), MUTED);
         }
-        None => "last 5 min".into(),
-    };
-    painter.text(rect.right_top(), Align2::RIGHT_TOP, note, regular(12.0), MUTED);
+        for (i, c) in chunk.iter().enumerate() {
+            text(0.0, i + 1, Align2::LEFT_CENTER, name(block * 8 + i, c, cores), MUTED);
+            let values = [format!("{:.0}%", c.load), format!("{:.1}", c.mhz / 1000.0), c.temp.to_string(), format!("{:.2}", c.volts)];
+            for (k, (x, value)) in columns.into_iter().zip(values).enumerate() {
+                text(x, i + 1, Align2::RIGHT_CENTER, value, if k == 2 && c.temp >= 90 { CAUTION } else { TEXT });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -400,13 +587,13 @@ mod tests {
     }
 
     impl Harness {
-        fn new(size: egui::Vec2) -> Self {
+        fn new(size: egui::Vec2, details: bool) -> Self {
             let (cmd_tx, commands) = channel();
             let (event_tx, events) = channel();
             for t in 0..HISTORY + 10 {
                 event_tx.send(Event::Sample(demo_sample(t))).unwrap();
             }
-            let app = App::new(Session::new(Config::default(), cmd_tx), events);
+            let app = App::new(Session::new(Config { details, ..Config::default() }, cmd_tx), events);
             assert!(matches!(commands.recv(), Ok(Cmd::Keep(false))));
             let ctx = egui::Context::default();
             install(&ctx);
@@ -426,63 +613,91 @@ mod tests {
             }).collect()
         }
 
-        fn click(&mut self, label: &str) {
+        fn find(&mut self, label: &str) -> Pos2 {
             let texts = self.frame(vec![]);
-            let pos = texts.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("no {label}: {texts:?}")).1.center();
-            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            self.frame(vec![egui::Event::PointerMoved(pos)]);
-            self.frame(vec![button(true)]);
-            self.frame(vec![button(false)]);
+            texts.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("no {label}: {texts:?}")).1.center()
+        }
+
+        /// Press at one place and release at another.
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+            self.frame(vec![button(to, false)]);
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = self.find(label);
+            self.drag(pos, pos);
         }
     }
 
     #[test]
-    fn everything_fits_at_the_smallest_size() {
-        let size = crate::MIN_SIZE.into();
-        let mut h = Harness::new(size);
-        let texts = h.frame(vec![]);
-        let window = Rect::from_min_size(pos2(0.0, 0.0), size).shrink(8.0);
-        for want in ["E15", "Now 45 W, held by Intel/Lenovo (set to 130 W)", "Apply at startup", "Temperature limit"] {
-            assert!(texts.iter().any(|t| t.0 == want), "missing {want}");
-        }
-        for (i, (text, r)) in texts.iter().enumerate().filter(|(_, t)| !t.0.is_empty()) {
-            assert!(window.contains_rect(*r), "{text:?} is cut off at {r:?}");
-            for (other, o) in texts[..i].iter().filter(|t| !t.0.is_empty()) {
-                assert!(!r.shrink(1.5).intersects(o.shrink(1.5)), "{text:?} overlaps {other:?}");
+    fn everything_fits_in_both_views() {
+        let small = crate::MIN_SIZE.into();
+        for (size, details) in [(small, false), (small, true), (vec2(980.0, 720.0), true), (vec2(1900.0, 1000.0), true), (vec2(1900.0, 1000.0), false)] {
+            let mut h = Harness::new(size, details);
+            h.app.edit.pl1 = 118; // close to PL2, and unsaved
+            let texts = h.frame(vec![]);
+            let window = Rect::from_min_size(pos2(0.0, 0.0), size).shrink(8.0);
+            for want in ["E15", "Now 45 W, held by Intel/Lenovo", "Apply at startup", "Temperature limit", "Save to Balanced"] {
+                assert!(texts.iter().any(|t| t.0 == want), "missing {want}: {texts:?}");
+            }
+            assert_eq!(texts.iter().any(|t| t.0 == "Ring, GHz"), details);
+            for (i, (text, r)) in texts.iter().enumerate().filter(|(_, t)| !t.0.is_empty()) {
+                assert!(window.contains_rect(*r), "{text:?} is cut off at {r:?}");
+                for (other, o) in texts[..i].iter().filter(|t| !t.0.is_empty()) {
+                    assert!(!r.shrink(1.5).intersects(o.shrink(1.5)), "{text:?} overlaps {other:?} ({size:?}, details {details})");
+                }
             }
         }
     }
 
     #[test]
-    fn undervolt_is_hidden_until_allowed_and_sends_only_itself() {
-        let mut h = Harness::new(crate::MIN_SIZE.into());
-        h.app.session.voltage_block = Some("blocked by Windows");
-        h.app.session.config.undervolt_allowed = true;
-        h.click("Undervolt...");
-        h.frame(vec![]);
-        let texts = h.frame(vec![]);
-        assert!(texts.iter().any(|t| t.0 == "blocked by Windows"));
-        assert!(!texts.iter().any(|t| t.0 == "Apply undervolt"));
-
-        h.app.session.voltage_block = None;
-        h.app.session.config.undervolt_allowed = false;
-        h.frame(vec![]);
-        assert!(!h.frame(vec![]).iter().any(|t| t.0 == "Apply undervolt"));
-
-        h.app.session.config.undervolt_allowed = true;
-        h.app.undervolt = 50;
-        h.frame(vec![]);
-        h.frame(vec![]);
-        h.click("Apply undervolt");
-        assert!(matches!(h.commands.try_recv(), Ok(Cmd::Undervolt(50))));
+    fn dragging_a_line_changes_only_the_edit() {
+        let mut h = Harness::new(vec2(980.0, 720.0), false);
+        let before = h.app.edit;
+        let grip = h.find("PL1");
+        h.drag(grip, grip + vec2(0.0, 25.0));
+        assert!(h.app.edit.pl1 < before.pl1 && h.app.edit.pl2 == before.pl2, "{:?}", h.app.edit);
+        // Dragging PL1 above PL2 takes PL2 along, and it stops at the highest allowed value.
+        let grip = h.find("PL1");
+        h.drag(grip, grip - vec2(0.0, 400.0));
+        assert_eq!((h.app.edit.pl1, h.app.edit.pl2), (MAX_PL1, MAX_PL1));
+        let grip = h.find("Limit");
+        h.drag(grip, grip + vec2(0.0, 400.0));
+        assert_eq!(h.app.edit.temp, MIN_TEMP);
+        h.app.edit.check().unwrap();
         assert!(h.commands.try_recv().is_err());
-        h.click("Close");
-        assert!(!h.app.undervolt_open);
+    }
+
+    #[test]
+    fn scales_convert_both_ways() {
+        let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1000.0));
+        for (graph, range) in [(Graph::power(row), MIN_WATTS..=MAX_PL2), (Graph::temperature(row), MIN_TEMP..=TJ_MAX)] {
+            for v in range {
+                assert_eq!(graph.value(graph.y(v as f32)).round() as u32, v);
+            }
+        }
+    }
+
+    #[test]
+    fn readings_track_lowest_mean_and_highest() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(Session::new(Config::default(), tx), channel().1);
+        for (watts, reasons) in [(10.0, vec!["PL1"]), (40.0, vec![]), (25.0, vec!["PL1", "Thermal"]), (25.0, vec!["PL1"])] {
+            app.on_sample(Sample { pkg_watts: watts, reasons, ..Sample::default() });
+        }
+        let t = app.stats.iter().find(|t| t.name == "Total power, W").unwrap();
+        assert_eq!((t.now, t.low, t.sum / t.count, t.high), (25.0, 10.0, 25.0, 40.0));
+        assert!(!app.stats.iter().any(|t| t.name == "Ring, GHz")); // not readable, so not listed
+        assert_eq!(limited(&app.history), "Limited, last 5 min: PL1 75%, Thermal 25%");
     }
 
     #[test]
     fn only_apply_sends_limits() {
-        let mut h = Harness::new(vec2(980.0, 720.0));
+        let mut h = Harness::new(vec2(980.0, 720.0), false);
         h.click("Quiet");
         assert!(h.commands.try_recv().is_err());
         h.click("Apply");
