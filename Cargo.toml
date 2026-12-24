@@ -1,0 +1,13 @@
+[package]
+name = "oxidecpu"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.30.2"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+
+[profile.release]
+lto = "thin"
+strip = true
