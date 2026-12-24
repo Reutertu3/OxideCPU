@@ -68,6 +68,10 @@ Then copy `llvm-ar.exe` from the toolchain's `lib\rustlib\x86_64-pc-windows-gnu\
 
 `--apply` and `--status` need an administrator terminal.
 
+## License
+
+OxideCPU is licensed under the [Apache License 2.0](LICENSE). The files below keep their own licenses.
+
 ## Bundled third-party files
 
 - `gui/assets/B612-*.ttf`: the B612 typeface, SIL Open Font License (`gui/assets/B612-OFL.txt`).

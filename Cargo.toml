@@ -5,6 +5,7 @@ members = ["gui"]
 name = "oxidecpu"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 
 [dependencies]
 ratatui = "0.30.2"
