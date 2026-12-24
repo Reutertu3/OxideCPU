@@ -2,6 +2,7 @@
 use crate::config::{self, State};
 use crate::limits::*;
 use crate::pawnio::{Module, MCHBAR_MODULE, MSR_MODULE};
+use crate::voltage;
 use std::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -54,6 +55,8 @@ pub struct Sample {
     pub power_locked: bool,
     pub temp_locked: bool,
     pub rewrites: u32,
+    /// Voltage offset in mV, negative when undervolted. Only read while undervolting is allowed.
+    pub offset: Option<i32>,
 }
 
 impl Sample {
@@ -78,13 +81,27 @@ pub enum Cmd {
     Apply(Limits),
     Restore,
     Keep(bool),
+    /// Undervolt by this many mV.
+    Undervolt(u32),
+    /// Watch the voltage offset; turning this off also removes our undervolt.
+    AllowUndervolt(bool),
 }
 
 pub enum Event {
     Sample(Sample),
     Applied(Limits),
     Restored,
+    Undervolted(u32),
     Error(String),
+}
+
+impl voltage::Registers for Module {
+    fn read(&self, msr: u64) -> Result<u64, String> {
+        self.read_msr(msr)
+    }
+    fn write(&self, msr: u64, value: u64) -> Result<(), String> {
+        self.write_msr(msr, value)
+    }
 }
 
 pub fn check_model() -> Result<(), String> {
@@ -124,6 +141,7 @@ pub struct Cpu {
     /// Limits applied in this session, re-applied while `keep` is on.
     target: Option<Limits>,
     rewrites: u32,
+    watch_voltage: bool,
 }
 
 impl Cpu {
@@ -145,6 +163,7 @@ impl Cpu {
             keep: false,
             target: None,
             rewrites: 0,
+            watch_voltage: false,
         })
     }
 
@@ -178,6 +197,9 @@ impl Cpu {
         s.platform = self.mchbar.as_ref().and_then(|m| m.read_mmio(MMIO_POWER_LIMIT).ok()).map(|r| decode_power(r, self.units));
         s.temp_limit = decode_temp(temp_raw);
         s.rewrites = self.rewrites;
+        if self.watch_voltage {
+            s.offset = voltage::read(&self.msr).ok().map(voltage::offset);
+        }
         Ok(s)
     }
 
@@ -220,6 +242,7 @@ impl Cpu {
             power_applied: Some(new_power),
             temp_original: Some(original(temp, self.state.temp_applied, self.state.temp_original)),
             temp_applied: Some(new_temp),
+            ..self.state.clone()
         };
         config::save_state(&self.state)?;
         self.write_checked(POWER_LIMIT, new_power)?;
@@ -228,17 +251,50 @@ impl Cpu {
         Ok(())
     }
 
-    fn restore(&mut self) -> Result<(), String> {
-        let (Some(power), Some(temp)) = (self.state.power_original, self.state.temp_original) else {
-            return Err("nothing to restore: no limits have been applied".into());
-        };
-        self.target = None;
-        self.write_checked(POWER_LIMIT, power)?;
-        self.write_checked(TEMP_TARGET, temp)?;
-        self.state = State::default();
+    fn undervolt(&mut self, mv: u32) -> Result<(), String> {
+        voltage::check(mv)?;
+        if let Some(reason) = voltage::block_reason() {
+            return Err(reason.into());
+        }
+        let current = voltage::read(&self.msr)?;
+        let want = voltage::undervolted(current, mv);
+        let previous = self.state.clone();
+        self.state.voltage_original = Some(original(current, previous.voltage_applied, previous.voltage_original));
+        self.state.voltage_applied = Some(want);
+        config::save_state(&self.state)?;
+        voltage::set(&self.msr, want).inspect_err(|_| {
+            self.state = previous;
+            let _ = config::save_state(&self.state);
+        })
+    }
+
+    fn restore_voltage(&mut self) -> Result<(), String> {
+        // If Windows has started blocking this, it took a reboot, which reset the voltage too.
+        if let (Some(words), None) = (self.state.voltage_original, voltage::block_reason()) {
+            voltage::set(&self.msr, words)?;
+        }
+        self.state.voltage_original = None;
+        self.state.voltage_applied = None;
         config::save_state(&self.state)
     }
 
+    fn allow_undervolt(&mut self, on: bool) -> Result<(), String> {
+        self.watch_voltage = on && voltage::block_reason().is_none();
+        if on || self.state.voltage_original.is_none() { Ok(()) } else { self.restore_voltage() }
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        if self.state == State::default() {
+            return Err("nothing to restore: nothing has been applied".into());
+        }
+        self.target = None;
+        if let (Some(power), Some(temp)) = (self.state.power_original, self.state.temp_original) {
+            self.write_checked(POWER_LIMIT, power)?;
+            self.write_checked(TEMP_TARGET, temp)?;
+        }
+        self.state = State { voltage_original: self.state.voltage_original, voltage_applied: self.state.voltage_applied, ..State::default() };
+        self.restore_voltage()
+    }
     /// Put the applied limits back if something else changed them.
     fn hold(&mut self) -> Result<(), String> {
         let (true, Some(l)) = (self.keep, self.target) else { return Ok(()) };
@@ -263,6 +319,11 @@ impl Cpu {
             let event = match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Apply(l)) => self.apply(&l).map(|_| Event::Applied(l)),
                 Ok(Cmd::Restore) => self.restore().map(|_| Event::Restored),
+                Ok(Cmd::Undervolt(mv)) => self.undervolt(mv).map(|_| Event::Undervolted(mv)),
+                Ok(Cmd::AllowUndervolt(on)) => match self.allow_undervolt(on) {
+                    Ok(()) => continue,
+                    Err(e) => Err(e),
+                },
                 Ok(Cmd::Keep(on)) => {
                     self.keep = on;
                     continue;

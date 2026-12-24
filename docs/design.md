@@ -7,7 +7,7 @@ It sets power and thermal limits and shows detailed CPU readings.
 
 - **Driver:** the official signed PawnIO, with its installer and signed modules embedded in our exe.
   Our own driver build would need Microsoft signing; WinRing0 is blocked by Windows.
-- **No undervolting:** Memory Integrity blocks it, and we don't ask the user to turn that off.
+- **Undervolting is opt-in** and separate from profiles, startup and "keep applied". See below.
 - **Limits reset on reboot** unless the user turns on "apply at startup".
 - **Nothing is written until Enter.** Values are range-checked, written, and read back. The previous
   register values are saved first so Restore works even after restarting the app.
@@ -34,6 +34,18 @@ The desktop app uses egui: native Rust with GPU drawing and no WebView. GPUI was
 needs Microsoft's shader compiler and SDK on Windows. The look comes from OxideSend's `style.css`:
 B612 type, warm glass panels, round instruments. Its green-ended progress ramp is reversed on the
 dials, where the far end is a limit rather than "arrived".
+
+## Undervolting
+
+Offsets go through the overclocking mailbox (MSR 0x150), 0 to -150 mV, never positive. Intel does not
+document it; the format comes from intel-undervolt and linux-intel-undervolt, written for older chips.
+**It has not run on real hardware yet**, only against a simulated register, so the code is defensive:
+
+- Under a hypervisor (Memory Integrity, Hyper-V, WSL) no voltage command is sent at all.
+- Cores (plane 0) and cache (plane 2) get the same offset, since they share a supply. That this holds
+  for Raptor Lake is an assumption.
+- Every write is read back. If either plane fails, both go back to what they were.
+- It is never applied automatically, so a crash is always cleared by restarting.
 
 ## Known gaps
 

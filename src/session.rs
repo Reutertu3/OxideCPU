@@ -2,7 +2,7 @@
 use crate::config::{self, Config};
 use crate::cpu::{self, Cmd, Cpu, Event};
 use crate::limits::Limits;
-use crate::{pawnio, setup};
+use crate::{pawnio, setup, voltage};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -11,6 +11,8 @@ pub struct Session {
     pub config: Config,
     /// Limits applied since the app opened.
     pub applied: Option<Limits>,
+    /// Why undervolting cannot work right now, if Windows blocks it.
+    pub voltage_block: Option<&'static str>,
     commands: Sender<Cmd>,
 }
 
@@ -27,7 +29,11 @@ pub fn start() -> Result<(Session, Receiver<Event>, JoinHandle<()>), String> {
 impl Session {
     pub fn new(config: Config, commands: Sender<Cmd>) -> Self {
         let _ = commands.send(Cmd::Keep(config.keep_applied));
-        Session { config, applied: None, commands }
+        let voltage_block = voltage::block_reason();
+        if config.undervolt_allowed && voltage_block.is_none() {
+            let _ = commands.send(Cmd::AllowUndervolt(true));
+        }
+        Session { config, applied: None, voltage_block, commands }
     }
 
     pub fn profile_limits(&self) -> Limits {
@@ -55,6 +61,37 @@ impl Session {
     pub fn on_restored(&mut self) -> Result<String, String> {
         self.applied = None;
         Ok("Original limits restored.".into())
+    }
+
+    /// Undervolting is turned on and can work.
+    pub fn undervolting(&self) -> bool {
+        self.config.undervolt_allowed && self.voltage_block.is_none()
+    }
+
+    pub fn toggle_undervolt(&mut self) -> Result<String, String> {
+        let on = !self.config.undervolt_allowed;
+        if let (true, Some(reason)) = (on, self.voltage_block) {
+            return Err(reason.into());
+        }
+        self.config.undervolt_allowed = on;
+        let _ = self.commands.send(Cmd::AllowUndervolt(on));
+        config::save_config(&self.config).map(|_| {
+            if on { "Undervolting is on. Nothing changes until you apply an offset." } else { "Undervolting is off and any undervolt is removed." }.into()
+        })
+    }
+
+    pub fn undervolt(&self, mv: u32) {
+        if self.undervolting() {
+            let _ = self.commands.send(Cmd::Undervolt(mv));
+        }
+    }
+
+    pub fn on_undervolted(&mut self, mv: u32) -> Result<String, String> {
+        self.config.undervolt = mv;
+        config::save_config(&self.config).map(|_| match mv {
+            0 => "Undervolt removed.".into(),
+            _ => format!("Undervolted by {mv} mV until you restart."),
+        })
     }
 
     pub fn save_profile(&mut self, l: Limits) -> Result<String, String> {
@@ -109,6 +146,25 @@ mod tests {
     fn startup_needs_applied_limits() {
         let (tx, _rx) = channel();
         assert!(Session::new(Config::default(), tx).toggle_boot().is_err());
+    }
+
+    #[test]
+    fn undervolting_needs_permission_and_an_unblocked_cpu() {
+        let (tx, rx) = channel();
+        let mut s = Session::new(Config::default(), tx);
+        let _ = rx.recv();
+        s.voltage_block = None;
+        s.undervolt(50); // not turned on
+        s.config.undervolt_allowed = true;
+        s.voltage_block = Some("blocked");
+        s.undervolt(50);
+        s.config.undervolt_allowed = false;
+        assert_eq!(s.toggle_undervolt(), Err("blocked".into()));
+        assert!(rx.try_recv().is_err());
+        s.voltage_block = None;
+        s.config.undervolt_allowed = true;
+        s.undervolt(50);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Undervolt(50))));
     }
 
     #[test]

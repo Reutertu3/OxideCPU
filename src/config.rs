@@ -1,6 +1,7 @@
 //! Settings and restore data. Kept in Program Files because the app runs elevated
 //! and non-admin programs must not be able to edit what it applies.
 use crate::limits::Limits;
+use crate::voltage::{self, Words};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -18,6 +19,12 @@ pub struct Profile {
 pub struct Config {
     pub selected: usize,
     pub keep_applied: bool,
+    /// The user turned undervolting on. Older settings files don't have this.
+    #[serde(default)]
+    pub undervolt_allowed: bool,
+    /// Last undervolt that worked, in mV. Offered again, never applied by itself.
+    #[serde(default)]
+    pub undervolt: u32,
     /// Limits applied at startup; None means limits reset on reboot.
     pub at_boot: Option<Limits>,
     pub profiles: Vec<Profile>,
@@ -29,6 +36,8 @@ impl Default for Config {
         Config {
             selected: 1,
             keep_applied: false,
+            undervolt_allowed: false,
+            undervolt: 0,
             at_boot: None,
             profiles: vec![p("Quiet", 30, 45, 28, 80), p("Balanced", 55, 120, 28, 90), p("Performance", 130, 170, 56, 95)],
         }
@@ -40,6 +49,7 @@ impl Config {
         if self.selected >= self.profiles.len() {
             return Err("selected profile does not exist".into());
         }
+        voltage::check(self.undervolt)?;
         self.profiles.iter().map(|p| &p.limits).chain(&self.at_boot).try_for_each(Limits::check)
     }
 }
@@ -51,6 +61,8 @@ pub struct State {
     pub power_applied: Option<u64>,
     pub temp_original: Option<u64>,
     pub temp_applied: Option<u64>,
+    pub voltage_original: Option<Words>,
+    pub voltage_applied: Option<Words>,
 }
 
 fn load<T: DeserializeOwned + Default>(file: &str) -> Result<T, String> {
@@ -102,7 +114,16 @@ mod tests {
     }
 
     #[test]
+    fn reads_files_from_before_undervolting() {
+        let new = toml::to_string_pretty(&Config::default()).unwrap();
+        let old: String = new.lines().filter(|l| !l.starts_with("undervolt")).map(|l| format!("{l}\n")).collect();
+        assert_ne!(new.trim(), old.trim());
+        assert_eq!(toml::from_str::<Config>(&old).unwrap(), Config::default());
+    }
+
+    #[test]
     fn rejects_unsafe_edits() {
+        assert!(Config { undervolt: 500, ..Config::default() }.check().is_err());
         let mut c = Config::default();
         c.at_boot = Some(Limits { pl1: 1, pl2: 1, tau: 1, temp: 10 });
         assert!(c.check().is_err());

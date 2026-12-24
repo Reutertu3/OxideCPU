@@ -1,18 +1,19 @@
 //! The Oxide suite's look (from OxideSend's style.css), as egui colors and shapes.
+//! The accents and background light are a little more muted than OxideSend's.
 use eframe::egui::{self, epaint::Shadow, vec2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Mesh, Pos2, Rect, Stroke, StrokeKind};
 use std::sync::Arc;
 
 pub const SURFACE: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x23);
 pub const TEXT: Color32 = Color32::from_rgb(0xf7, 0xed, 0xdc);
 pub const MUTED: Color32 = Color32::from_rgb(0xd0, 0xc7, 0xb6);
-pub const COMMAND: Color32 = Color32::from_rgb(0xf2, 0x9c, 0x72);
-pub const COMMAND_FILL: Color32 = Color32::from_rgb(0xb3, 0x4c, 0x2a);
-pub const CAUTION: Color32 = Color32::from_rgb(0xf0, 0xb2, 0x4a);
-pub const ENGAGED: Color32 = Color32::from_rgb(0xab, 0xbd, 0x86);
-pub const WARNING: Color32 = Color32::from_rgb(0xff, 0x9a, 0x94);
+pub const COMMAND: Color32 = Color32::from_rgb(0xdf, 0x99, 0x7a);
+pub const COMMAND_FILL: Color32 = Color32::from_rgb(0x9c, 0x4d, 0x34);
+pub const CAUTION: Color32 = Color32::from_rgb(0xdc, 0xae, 0x62);
+pub const ENGAGED: Color32 = Color32::from_rgb(0xa8, 0xb4, 0x8e);
+pub const WARNING: Color32 = Color32::from_rgb(0xe8, 0xa0, 0x9a);
 pub const RUST: Color32 = COMMAND_FILL;
-pub const AMBER: Color32 = Color32::from_rgb(0xc0, 0x75, 0x2e);
-pub const OLIVE: Color32 = Color32::from_rgb(0x6b, 0x7a, 0x4f);
+pub const AMBER: Color32 = Color32::from_rgb(0xa5, 0x70, 0x40);
+pub const OLIVE: Color32 = Color32::from_rgb(0x67, 0x72, 0x50);
 
 /// Cream at some opacity: raised .09, hover .16, hairline .2, pressed .24, control stroke .42.
 pub fn cream(opacity: f32) -> Color32 {
@@ -30,7 +31,7 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Calm to hot. OxideSend's ramp ends in green for "arrived"; here the far end is a limit.
 pub fn heat(t: f32) -> Color32 {
-    if t < 0.6 { mix(ENGAGED, CAUTION, t / 0.6) } else { mix(CAUTION, Color32::from_rgb(0xe2, 0x5a, 0x32), (t - 0.6) / 0.4) }
+    if t < 0.6 { mix(ENGAGED, CAUTION, t / 0.6) } else { mix(CAUTION, Color32::from_rgb(0xc9, 0x62, 0x42), (t - 0.6) / 0.4) }
 }
 
 pub fn regular(size: f32) -> FontId {
@@ -97,10 +98,10 @@ pub fn glass() -> Frame {
 pub fn background(painter: &egui::Painter, rect: Rect) {
     // center (fraction of window), radii (fraction of the longer side), color, opacity, reach
     const LIGHTS: [(f32, f32, f32, f32, Color32, f32, f32); 4] = [
-        (-0.04, 1.00, 0.34, 0.28, Color32::from_rgb(0x8f, 0x3c, 0x20), 0.65, 0.70),
-        (0.74, 1.04, 0.56, 0.46, OLIVE, 0.95, 0.72),
-        (1.00, 0.30, 0.40, 0.34, Color32::from_rgb(0xc9, 0x8a, 0x2f), 0.72, 0.72),
-        (0.22, 0.12, 0.44, 0.32, RUST, 0.88, 0.72),
+        (-0.04, 1.00, 0.34, 0.28, Color32::from_rgb(0x7c, 0x40, 0x2a), 0.50, 0.70),
+        (0.74, 1.04, 0.56, 0.46, OLIVE, 0.70, 0.72),
+        (1.00, 0.30, 0.40, 0.34, Color32::from_rgb(0xb0, 0x83, 0x42), 0.50, 0.72),
+        (0.22, 0.12, 0.44, 0.32, RUST, 0.62, 0.72),
     ];
     const N: u32 = 40;
     let long = rect.width().max(rect.height());

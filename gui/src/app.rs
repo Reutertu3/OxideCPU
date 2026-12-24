@@ -4,6 +4,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Button, Color32, DragValue, Rect, R
 use oxidecpu::cpu::{Core, Event, Sample};
 use oxidecpu::limits::{Limits, MAX_PL1, MAX_PL2, MIN_TEMP, MIN_WATTS, TAUS, TJ_MAX};
 use oxidecpu::session::Session;
+use oxidecpu::voltage::MAX_UNDERVOLT;
 use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ pub struct App {
     session: Session,
     events: Receiver<Event>,
     edit: Limits,
+    undervolt: u32,
+    undervolt_open: bool,
     sample: Option<Sample>,
     watts: VecDeque<f32>,
     temps: VecDeque<f32>,
@@ -23,7 +26,7 @@ pub struct App {
 
 impl App {
     pub fn new(session: Session, events: Receiver<Event>) -> Self {
-        App { edit: session.profile_limits(), session, events, sample: None, watts: VecDeque::new(), temps: VecDeque::new(), toast: None }
+        App { edit: session.profile_limits(), undervolt: session.config.undervolt, undervolt_open: false, session, events, sample: None, watts: VecDeque::new(), temps: VecDeque::new(), toast: None }
     }
 
     fn say(&mut self, r: Result<String, String>) {
@@ -51,6 +54,10 @@ impl App {
                 let r = self.session.on_restored();
                 self.say(r);
             }
+            Event::Undervolted(mv) => {
+                let r = self.session.on_undervolted(mv);
+                self.say(r);
+            }
             Event::Error(e) => self.say(Err(e)),
         }
     }
@@ -68,6 +75,9 @@ impl App {
         ui.scope_builder(UiBuilder::new().max_rect(page.with_max_y(body.min.y)), |ui| self.header(ui));
         ui.scope_builder(UiBuilder::new().max_rect(body.with_max_x(split)), |ui| self.monitor(ui));
         ui.scope_builder(UiBuilder::new().max_rect(body.with_min_x(split + 24.0)), |ui| self.controls(ui));
+        if self.undervolt_open {
+            self.undervolt_dialog(ui.ctx());
+        }
         self.show_toast(ui, window);
     }
 
@@ -178,13 +188,17 @@ impl App {
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
-                let apply = Button::new(RichText::new("Apply").font(bold(14.0))).fill(COMMAND_FILL).stroke(Stroke::new(1.0, COMMAND)).min_size(vec2(110.0, 36.0));
-                if ui.add(apply).clicked() {
+                if ui.add(primary("Apply")).clicked() {
                     self.session.apply(self.edit);
                 }
                 if ui.add(Button::new("Restore originals").min_size(vec2(0.0, 36.0))).clicked() {
                     self.session.restore();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(quiet("Undervolt...")).clicked() {
+                        self.undervolt_open = true;
+                    }
+                });
             });
             ui.add_space(4.0);
             ui.separator();
@@ -207,6 +221,43 @@ impl App {
         });
     }
 
+    fn undervolt_dialog(&mut self, ctx: &egui::Context) {
+        // Over the page's own glass, so it needs more body to stay readable.
+        let frame = glass().fill(Color32::from_rgb(42, 41, 34)).inner_margin(24);
+        let modal = egui::Modal::new(egui::Id::unique("undervolt")).frame(frame).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(RichText::new("Undervolt").font(bold(15.0)));
+            ui.label(RichText::new("A lower voltage means less heat at the same speed. Too low and Windows freezes or crashes, so save your work, go down in small steps, and test each one under load.").color(MUTED));
+            if let Some(reason) = self.session.voltage_block {
+                ui.label(RichText::new("Not available right now").font(bold(14.0)).color(CAUTION));
+                ui.label(reason);
+            } else {
+                if option(ui, self.session.config.undervolt_allowed, "Allow undervolting", "Turning this off removes the undervolt") {
+                    let r = self.session.toggle_undervolt();
+                    self.say(r);
+                }
+                if self.session.undervolting() {
+                    let now = match self.sample.as_ref().and_then(|s| s.offset) {
+                        Some(mv) => format!("{mv} mV"),
+                        None => "not readable, probably locked by the BIOS".into(),
+                    };
+                    limit(ui, "Lower the voltage of cores and cache by", " mV", &mut self.undervolt, 0..=MAX_UNDERVOLT, &now);
+                    ui.label(RichText::new("It is never applied by itself. If Windows crashes, restarting resets it.").color(MUTED));
+                }
+            }
+            ui.horizontal(|ui| {
+                if self.session.undervolting() && ui.add(primary("Apply undervolt")).clicked() {
+                    self.session.undervolt(self.undervolt);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(Button::new("Close").min_size(vec2(0.0, 36.0))).clicked()).inner
+            }).inner
+        });
+        if modal.inner || modal.should_close() {
+            self.undervolt_open = false;
+        }
+    }
+
     fn show_toast(&mut self, ui: &Ui, window: Rect) {
         let Some((text, bad, since)) = &self.toast else { return };
         let left = Duration::from_secs(if *bad { 10 } else { 5 }).saturating_sub(since.elapsed());
@@ -215,7 +266,7 @@ impl App {
             return;
         }
         ui.ctx().request_repaint_after(left);
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("toast")));
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("toast")));
         let galley = painter.layout(text.clone(), regular(14.0), SURFACE, window.width() - 100.0);
         let rect = Align2::CENTER_BOTTOM.align_size_within_rect(galley.size() + vec2(36.0, 22.0), window.shrink(24.0));
         painter.rect_filled(rect, 8, if *bad { WARNING } else { TEXT });
@@ -227,6 +278,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+}
+
+fn primary(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).font(bold(14.0))).fill(COMMAND_FILL).stroke(Stroke::new(1.0, COMMAND)).min_size(vec2(110.0, 36.0))
 }
 
 fn quiet(label: &str) -> Button<'_> {
@@ -396,6 +451,33 @@ mod tests {
                 assert!(!r.shrink(1.5).intersects(o.shrink(1.5)), "{text:?} overlaps {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn undervolt_is_hidden_until_allowed_and_sends_only_itself() {
+        let mut h = Harness::new(crate::MIN_SIZE.into());
+        h.app.session.voltage_block = Some("blocked by Windows");
+        h.app.session.config.undervolt_allowed = true;
+        h.click("Undervolt...");
+        h.frame(vec![]);
+        let texts = h.frame(vec![]);
+        assert!(texts.iter().any(|t| t.0 == "blocked by Windows"));
+        assert!(!texts.iter().any(|t| t.0 == "Apply undervolt"));
+
+        h.app.session.voltage_block = None;
+        h.app.session.config.undervolt_allowed = false;
+        h.frame(vec![]);
+        assert!(!h.frame(vec![]).iter().any(|t| t.0 == "Apply undervolt"));
+
+        h.app.session.config.undervolt_allowed = true;
+        h.app.undervolt = 50;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.click("Apply undervolt");
+        assert!(matches!(h.commands.try_recv(), Ok(Cmd::Undervolt(50))));
+        assert!(h.commands.try_recv().is_err());
+        h.click("Close");
+        assert!(!h.app.undervolt_open);
     }
 
     #[test]

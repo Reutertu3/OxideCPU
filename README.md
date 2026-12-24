@@ -27,7 +27,7 @@ OxideCPU has been tested on one laptop, and refuses to start on any CPU other th
 | Any other Intel CPU, any AMD or ARM CPU | Not supported |
 | Windows 11 (64-bit) | Tested on Pro, build 26300 |
 | Windows 10 | Untested |
-| Secure Boot and Memory Integrity | Tested with both on. Neither has to be turned off |
+| Secure Boot and Memory Integrity | Tested with both on. Neither has to be turned off, except Memory Integrity for undervolting |
 | PawnIO driver | Tested with 2.2.0, which is bundled |
 
 What works on the tested laptop:
@@ -39,11 +39,21 @@ What works on the tested laptop:
 | Raising power above what Intel/Lenovo software allows | Not possible: a second limit applies, and the lower one wins |
 | Temperature limit | Can be set, but other software overwrites it within seconds unless *Keep limits applied* is on |
 | Apply at startup | Not yet tested across a restart |
-| Undervolting, BD PROCHOT, Speed Shift | Not supported |
+| Undervolting | Experimental, off by default, and not yet tested on hardware. Needs Memory Integrity and other Windows virtualization features off, and a BIOS that allows it |
+| BD PROCHOT, Speed Shift | Not supported |
 
 - **Other tuning tools:** ThrottleStop, Intel XTU and similar tools set the same limits. Don't use
   them at the same time.
 - **Games:** some anti-cheat systems are reported to object to the PawnIO driver.
+
+### Undervolting
+
+A lower voltage means less heat at the same speed, but too low a voltage freezes or crashes Windows.
+Save your work first, go down in small steps, and test each one under load. An undervolt is never
+applied by itself, not even at startup, so restarting always clears it.
+
+Memory Integrity protects Windows from malicious drivers. OxideCPU does not turn it off for you, and
+keeping it on is the safer choice.
 
 [docs/design.md](docs/design.md) explains how the limits behave and why.
 

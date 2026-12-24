@@ -6,3 +6,4 @@ pub mod limits;
 pub mod pawnio;
 pub mod session;
 pub mod setup;
+pub mod voltage;

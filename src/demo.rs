@@ -20,7 +20,9 @@ pub fn start() -> (Session, Receiver<Event>) {
             }
         }
     });
-    (Session::new(Config::default(), commands), rx)
+    let mut session = Session::new(Config::default(), commands);
+    session.voltage_block = None; // so the undervolt controls can be looked at too
+    (session, rx)
 }
 /// Plausible readings for looking at the window without touching the CPU.
 pub fn demo_sample(t: usize) -> Sample {
@@ -41,6 +43,7 @@ pub fn demo_sample(t: usize) -> Sample {
         main: limits(130.0, 170.0),
         platform: Some(limits(45.0, 60.0)),
         temp_limit: 90,
+        offset: Some(0),
         ..Sample::default()
     }
 }
