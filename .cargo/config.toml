@@ -1,0 +1,5 @@
+# Rust's bundled GNU linker corrupts the import table here: the desktop app crashed
+# before main() with an unfilled function pointer. LLVM's linker, also bundled, is fine.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-Clinker-flavor=ld.lld", "-Clink-self-contained=yes"]

@@ -41,19 +41,23 @@ impl Limits {
     pub fn adjust(&mut self, field: usize, up: bool, step: u32) {
         let nudge = |v: u32, lo: u32, hi: u32| if up { v + step } else { v.saturating_sub(step) }.clamp(lo, hi);
         match field {
-            0 => {
-                self.pl1 = nudge(self.pl1, MIN_WATTS, MAX_PL1);
-                self.pl2 = self.pl2.max(self.pl1);
-            }
-            1 => {
-                self.pl2 = nudge(self.pl2, MIN_WATTS, MAX_PL2);
-                self.pl1 = self.pl1.min(self.pl2);
-            }
+            0 => self.pl1 = nudge(self.pl1, MIN_WATTS, MAX_PL1),
+            1 => self.pl2 = nudge(self.pl2, MIN_WATTS, MAX_PL2),
             2 => {
                 let i = TAUS.iter().position(|t| *t >= self.tau).unwrap_or(TAUS.len() - 1);
                 self.tau = TAUS[if up { (i + 1).min(TAUS.len() - 1) } else { i.saturating_sub(1) }];
             }
             _ => self.temp = nudge(self.temp, MIN_TEMP, TJ_MAX),
+        }
+        self.follow(field);
+    }
+
+    /// After changing PL1 (0) or PL2 (1), move the other so PL1 never exceeds PL2.
+    pub fn follow(&mut self, field: usize) {
+        match field {
+            0 => self.pl2 = self.pl2.max(self.pl1),
+            1 => self.pl1 = self.pl1.min(self.pl2),
+            _ => {}
         }
     }
 }

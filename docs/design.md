@@ -24,6 +24,17 @@ It sets power and thermal limits and shows detailed CPU readings.
 - The temperature limit (MSR 0x1A2) switches between 90 and 94 °C every few seconds. A custom value
   needs "keep applied", which only works while the app is open.
 
+## Two apps
+
+The root package is a library (CPU access, limits, settings, `session.rs`) plus the terminal app;
+`gui/` is the desktop app. A system-wide lock stops both from running at once, since they would fight
+over the limits.
+
+The desktop app uses egui: native Rust with GPU drawing and no WebView. GPUI was ruled out because it
+needs Microsoft's shader compiler and SDK on Windows. The look comes from OxideSend's `style.css`:
+B612 type, warm glass panels, round instruments. Its green-ended progress ramp is reversed on the
+dials, where the far end is a limit rather than "arrived".
+
 ## Known gaps
 
 - "Apply at startup" writes once, so the temperature limit is soon overwritten unless the app is open.

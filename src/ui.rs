@@ -1,43 +1,37 @@
 //! The terminal interface.
-use crate::config::{self, Config};
-use crate::cpu::{Cmd, Core, Event, Sample};
-use crate::limits::Limits;
-use crate::setup;
+use oxidecpu::cpu::{Core, Event, Sample};
+use oxidecpu::limits::Limits;
+use oxidecpu::session::Session;
 use ratatui::crossterm::event::{self, Event as Input, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Paragraph, RenderDirection, Sparkline};
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 const HISTORY: usize = 300;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
 pub struct App {
-    config: Config,
+    session: Session,
     edit: Limits,
     field: usize,
-    applied: Option<Limits>,
     sample: Option<Sample>,
     watts: VecDeque<u64>,
     temps: VecDeque<u64>,
     note: (String, bool),
-    commands: Sender<Cmd>,
 }
 
 impl App {
-    pub fn new(config: Config, commands: Sender<Cmd>) -> Self {
-        let _ = commands.send(Cmd::Keep(config.keep_applied));
+    pub fn new(session: Session) -> Self {
         App {
-            edit: config.profiles[config.selected].limits,
-            config,
+            edit: session.profile_limits(),
+            session,
             field: 0,
-            applied: None,
             sample: None,
             watts: VecDeque::new(),
             temps: VecDeque::new(),
             note: ("Nothing changes until you press Enter.".into(), false),
-            commands,
         }
     }
 
@@ -78,17 +72,12 @@ impl App {
                 self.sample = Some(s);
             }
             Event::Applied(l) => {
-                self.applied = Some(l);
-                let mut r = Ok("Applied and read back.".to_string());
-                if self.config.at_boot.is_some() {
-                    self.config.at_boot = Some(l);
-                    r = config::save_config(&self.config).map(|_| "Applied; also updated for startup.".into());
-                }
+                let r = self.session.on_applied(l);
                 self.say(r);
             }
             Event::Restored => {
-                self.applied = None;
-                self.say(Ok("Original limits restored.".into()));
+                let r = self.session.on_restored();
+                self.say(r);
             }
             Event::Error(e) => self.say(Err(e)),
         }
@@ -106,50 +95,29 @@ impl App {
             KeyCode::Down => self.field = (self.field + 1) % 4,
             KeyCode::Left => self.edit.adjust(self.field, false, step),
             KeyCode::Right => self.edit.adjust(self.field, true, step),
-            KeyCode::Enter => {
-                let _ = self.commands.send(Cmd::Apply(self.edit));
-            }
-            KeyCode::Char('r') => {
-                let _ = self.commands.send(Cmd::Restore);
-            }
+            KeyCode::Enter => self.session.apply(self.edit),
+            KeyCode::Char('r') => self.session.restore(),
             KeyCode::Char('p') => {
-                self.config.selected = (self.config.selected + 1) % self.config.profiles.len();
-                self.edit = self.config.profiles[self.config.selected].limits;
+                let c = &mut self.session.config;
+                c.selected = (c.selected + 1) % c.profiles.len();
+                self.edit = self.session.profile_limits();
                 self.say(Ok("Profile loaded. Press Enter to apply it.".into()));
             }
             KeyCode::Char('s') => {
-                let i = self.config.selected;
-                self.config.profiles[i].limits = self.edit;
-                let r = config::save_config(&self.config).map(|_| format!("Saved to {}.", self.config.profiles[i].name));
+                let r = self.session.save_profile(self.edit);
                 self.say(r);
             }
             KeyCode::Char('k') => {
-                self.config.keep_applied ^= true;
-                let _ = self.commands.send(Cmd::Keep(self.config.keep_applied));
-                let r = config::save_config(&self.config).map(|_| "Keep applied works while OxideCPU is open.".into());
+                let r = self.session.toggle_keep();
                 self.say(r);
             }
             KeyCode::Char('b') => {
-                let r = self.toggle_boot();
+                let r = self.session.toggle_boot();
                 self.say(r);
             }
             _ => {}
         }
         true
-    }
-
-    fn toggle_boot(&mut self) -> Result<String, String> {
-        if self.config.at_boot.is_some() {
-            setup::disable_boot_task()?;
-            self.config.at_boot = None;
-            config::save_config(&self.config)?;
-            return Ok("Limits will reset on reboot.".into());
-        }
-        let l = self.applied.ok_or("Apply limits first, then turn on startup.")?;
-        setup::enable_boot_task()?;
-        self.config.at_boot = Some(l);
-        config::save_config(&self.config)?;
-        Ok("The applied limits will be set once at each startup.".into())
     }
 
     fn draw(&self, f: &mut Frame) {
@@ -169,8 +137,8 @@ impl App {
         f.render_widget(Paragraph::new(vec![
             Line::from(vec![
                 " OxideCPU ".bold().cyan(), " i9-14900HX   ".into(),
-                format!("Profile: {}", self.config.profiles[self.config.selected].name).into(),
-                if self.edit == self.config.profiles[self.config.selected].limits { "".into() } else { " (edited)".yellow() },
+                format!("Profile: {}", self.session.config.profiles[self.session.config.selected].name).into(),
+                if self.edit == self.session.profile_limits() { "".into() } else { " (edited)".yellow() },
             ]),
             Line::from(vec![
                 format!(" {}°C", s.pkg_temp).fg(heat(s.pkg_temp)).bold(),
@@ -199,23 +167,18 @@ impl App {
         let on = |b: bool| if b { "on" } else { "off" };
         f.render_widget(Paragraph::new(vec![
             Line::from(" ↑↓ select  ←→ change (Shift: 5)  Enter apply  R restore  P profile  S save  Q quit"),
-            Line::from(format!(" K keep applied: {} (rewritten {}x)   B apply at startup: {}", on(self.config.keep_applied), s.rewrites, on(self.config.at_boot.is_some()))),
+            Line::from(format!(" K keep applied: {} (rewritten {}x)   B apply at startup: {}", on(self.session.config.keep_applied), s.rewrites, on(self.session.config.at_boot.is_some()))),
         ]).style(DIM), keys);
     }
 
     fn limit_lines(&self, s: &Sample) -> Vec<Line<'static>> {
-        let watts = |main: f64, platform: Option<f64>, locked: bool| match platform {
-            _ if locked => format!("{main:.0} W  LOCKED by firmware"),
-            Some(p) if p < main => format!("{p:.0} W, held by Intel/Lenovo (ours: {main:.0} W)"),
-            Some(p) => format!("{main:.0} W (Intel/Lenovo: {p:.0} W)"),
-            None => format!("{main:.0} W"),
-        };
         let e = &self.edit;
+        let [pl1, pl2, tau, temp] = s.active_limits();
         [
-            ("PL1 sustained", format!("{} W", e.pl1), watts(s.main.pl1, s.platform.map(|p| p.pl1), s.power_locked)),
-            ("PL2 burst", format!("{} W", e.pl2), watts(s.main.pl2, s.platform.map(|p| p.pl2), s.power_locked)),
-            ("Tau", format!("{} s", e.tau), format!("{:.0} s", s.main.tau)),
-            ("Temp limit", format!("{}°C", e.temp), format!("{}°C{}", s.temp_limit, if s.temp_locked { "  LOCKED by firmware" } else { "" })),
+            ("PL1 sustained", format!("{} W", e.pl1), pl1),
+            ("PL2 burst", format!("{} W", e.pl2), pl2),
+            ("Tau", format!("{} s", e.tau), tau),
+            ("Temp limit", format!("{}°C", e.temp), temp),
         ].into_iter().enumerate().map(|(i, (name, want, active))| {
             let sel = i == self.field;
             Line::from(vec![
@@ -257,13 +220,15 @@ fn core_line((name, c): &(String, Core)) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::PowerLimits;
+    use oxidecpu::config::Config;
+    use oxidecpu::cpu::Cmd;
+    use oxidecpu::limits::PowerLimits;
     use ratatui::backend::TestBackend;
     use std::sync::mpsc::channel;
 
     fn app() -> (App, Receiver<Cmd>) {
         let (tx, rx) = channel();
-        let mut a = App::new(Config::default(), tx);
+        let mut a = App::new(Session::new(Config::default(), tx));
         assert!(matches!(rx.recv(), Ok(Cmd::Keep(false))));
         let core = |efficiency| Core { efficiency, mhz: 4100.0, load: 60.0, temp: 81, volts: 1.21 };
         a.on_event(Event::Sample(Sample {
@@ -283,7 +248,7 @@ mod tests {
         t.draw(|f| a.draw(f)).unwrap();
         let text = t.backend().to_string();
         println!("{text}");
-        for want in ["62.4 W", "Limited by: PL1", "P7", "E15", "45 W, held by Intel/Lenovo (ours: 130 W)", "Temp limit", "B apply at startup: off"] {
+        for want in ["62.4 W", "Limited by: PL1", "P7", "E15", "45 W, held by Intel/Lenovo (set to 130 W)", "Temp limit", "B apply at startup: off"] {
             assert!(text.contains(want), "missing {want}");
         }
     }
@@ -298,11 +263,5 @@ mod tests {
         a.on_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(rx.try_recv(), Ok(Cmd::Apply(l)) if l == a.edit));
         assert!(!a.on_key(KeyCode::Char('Q'), KeyModifiers::NONE));
-    }
-
-    #[test]
-    fn startup_needs_applied_limits() {
-        let (mut a, _rx) = app();
-        assert!(a.toggle_boot().is_err());
     }
 }

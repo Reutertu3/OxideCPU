@@ -1,11 +1,6 @@
-mod config;
-mod cpu;
-mod limits;
-mod pawnio;
-mod setup;
 mod ui;
 
-use std::sync::mpsc::channel;
+use oxidecpu::{cpu, pawnio, session, setup};
 use std::time::Duration;
 
 fn main() {
@@ -13,7 +8,7 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         [] => interactive(),
-        ["--apply"] => apply_at_boot(),
+        ["--apply"] => session::apply_at_boot(),
         ["--status", file] => status(file),
         _ => Err("usage: oxidecpu [--apply | --status FILE]".into()),
     };
@@ -33,30 +28,27 @@ fn interactive() -> Result<(), String> {
     if !setup::is_admin() {
         return setup::relaunch_as_admin();
     }
-    setup::ensure_driver()?;
-    let config = config::load_config()?;
-    let cpu = cpu::Cpu::open()?;
-    let (cmd_tx, cmd_rx) = channel();
-    let (event_tx, event_rx) = channel();
-    let worker = std::thread::spawn(move || cpu.run(cmd_rx, event_tx));
+    setup::claim_single_instance()?;
+    ensure_driver()?;
+    let (session, events, worker) = session::start()?;
     let mut terminal = ratatui::init();
-    let result = ui::App::new(config, cmd_tx).run(&mut terminal, event_rx);
+    let result = ui::App::new(session).run(&mut terminal, events);
     ratatui::restore();
     let _ = worker.join(); // finish any write in progress
     result
 }
 
-fn apply_at_boot() -> Result<(), String> {
-    cpu::check_model()?;
-    let limits = config::load_config()?.at_boot.ok_or("no startup limits are saved")?;
-    // The driver may still be starting this early in the boot.
-    for _ in 0..60 {
-        if pawnio::driver_available() {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
+fn ensure_driver() -> Result<(), String> {
+    if pawnio::driver_available() {
+        return Ok(());
     }
-    cpu::Cpu::open()?.apply(&limits)
+    println!("OxideCPU needs the signed PawnIO driver, which is not installed.\nInstall the bundled official version now? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        return Err("the PawnIO driver is required".into());
+    }
+    setup::install_driver()
 }
 
 fn status(file: &str) -> Result<(), String> {

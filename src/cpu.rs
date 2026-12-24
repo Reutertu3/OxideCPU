@@ -56,6 +56,24 @@ pub struct Sample {
     pub rewrites: u32,
 }
 
+impl Sample {
+    /// The limits in force, in the order PL1, PL2, tau, temperature.
+    pub fn active_limits(&self) -> [String; 4] {
+        let watts = |ours: f64, platform: Option<f64>| match platform {
+            _ if self.power_locked => format!("{ours:.0} W, locked by firmware"),
+            Some(p) if p < ours => format!("{p:.0} W, held by Intel/Lenovo (set to {ours:.0} W)"),
+            Some(p) => format!("{ours:.0} W (Intel/Lenovo: {p:.0} W)"),
+            None => format!("{ours:.0} W"),
+        };
+        [
+            watts(self.main.pl1, self.platform.map(|p| p.pl1)),
+            watts(self.main.pl2, self.platform.map(|p| p.pl2)),
+            format!("{:.0} s", self.main.tau),
+            format!("{}°C{}", self.temp_limit, if self.temp_locked { ", locked by firmware" } else { "" }),
+        ]
+    }
+}
+
 pub enum Cmd {
     Apply(Limits),
     Restore,

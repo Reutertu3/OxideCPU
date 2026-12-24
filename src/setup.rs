@@ -10,6 +10,24 @@ extern "system" {
     fn ShellExecuteW(hwnd: *mut c_void, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(security: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
+}
+
+/// Refuse to run next to another copy: two of them would fight over the limits.
+/// The lock is released when the process ends.
+pub fn claim_single_instance() -> Result<(), String> {
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    let name: Vec<u16> = "Global\\OxideCPU\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let error = std::io::Error::last_os_error();
+    if handle.is_null() || error.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+        return Err("OxideCPU is already open, in its window or in a terminal.".into());
+    }
+    Ok(())
+}
+
 static INSTALLER: &[u8] = include_bytes!("../assets/PawnIO_setup.exe");
 const TASK: &str = "OxideCPU";
 
@@ -27,17 +45,8 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     if r > 32 { Ok(()) } else { Err("OxideCPU needs administrator rights to reach the CPU".into()) }
 }
 
-pub fn ensure_driver() -> Result<(), String> {
-    if pawnio::driver_available() {
-        return Ok(());
-    }
-    println!("OxideCPU needs the signed PawnIO driver, which is not installed.\nInstall the bundled official version now? [y/N] ");
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
-    if !answer.trim().eq_ignore_ascii_case("y") {
-        return Err("the PawnIO driver is required".into());
-    }
-    // Unpacked to an admin-only folder so nothing can swap it before it runs.
+/// Run the bundled PawnIO installer. Ask the user first.
+pub fn install_driver() -> Result<(), String> {    // Unpacked to an admin-only folder so nothing can swap it before it runs.
     let path = config::dir().join("PawnIO_setup.exe");
     std::fs::create_dir_all(config::dir()).and_then(|_| std::fs::write(&path, INSTALLER)).map_err(|e| e.to_string())?;
     let status = Command::new(&path).status();

@@ -1,0 +1,8 @@
+[package]
+name = "oxidecpu-gui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "accesskit"] }
+oxidecpu = { path = ".." }
