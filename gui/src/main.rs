@@ -4,7 +4,7 @@ mod app;
 mod theme;
 
 use eframe::egui;
-use oxidecpu::{config::Config, cpu, cpu::Event, pawnio, session, session::Session, setup};
+use oxidecpu::{cpu, cpu::Event, demo, pawnio, session, session::Session, setup};
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -27,7 +27,10 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         [] => interactive(),
-        ["--demo"] => demo(),
+        ["--demo"] => {
+            let (session, events) = demo::start();
+            window(session, events)
+        }
         // The startup task has nobody to show a message to.
         ["--apply"] => std::process::exit(session::apply_at_boot().is_err() as i32),
         _ => Err("Usage: oxidecpu-gui [--apply | --demo]".into()),
@@ -59,23 +62,6 @@ fn interactive() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     }
     result
-}
-
-/// The window with made-up readings: no driver, no admin rights, nothing applied.
-fn demo() -> Result<(), String> {
-    let (commands, _ignored) = channel();
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for t in 0.. {
-            if tx.send(Event::Sample(app::demo_sample(t))).is_err() {
-                return;
-            }
-            if t > 200 {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-    });
-    window(Session::new(Config::default(), commands), rx)
 }
 
 fn window(session: Session, events: Receiver<Event>) -> Result<(), String> {

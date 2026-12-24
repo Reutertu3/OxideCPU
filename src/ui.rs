@@ -151,7 +151,9 @@ impl App {
         for (area, title, data, floor, color) in [(left, " Power W ", &self.watts, 60, Color::Cyan), (right, " Temp °C ", &self.temps, 100, Color::LightRed)] {
             let max = data.iter().copied().max().unwrap_or(0).max(floor);
             f.render_widget(Sparkline::default().block(Block::bordered().title(title).border_style(DIM)).data(data.iter().copied())
-                .direction(RenderDirection::RightToLeft).max(max).style(color), area);
+                .direction(RenderDirection::RightToLeft)
+                // The classic console font has no finer blocks than these.
+                .bar_set(symbols::bar::THREE_LEVELS).max(max).style(color), area);
         }
 
         let block = Block::bordered().title(" Cores: clock, temp, awake ").border_style(DIM);

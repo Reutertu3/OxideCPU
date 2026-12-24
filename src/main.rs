@@ -1,6 +1,9 @@
 mod ui;
 
-use oxidecpu::{cpu, pawnio, session, setup};
+use oxidecpu::cpu::Event;
+use oxidecpu::session::Session;
+use oxidecpu::{cpu, demo, pawnio, session, setup};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 fn main() {
@@ -8,9 +11,13 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         [] => interactive(),
+        ["--demo"] => {
+            let (session, events) = demo::start();
+            show(session, events)
+        }
         ["--apply"] => session::apply_at_boot(),
         ["--status", file] => status(file),
-        _ => Err("usage: oxidecpu [--apply | --status FILE]".into()),
+        _ => Err("usage: oxidecpu [--demo | --apply | --status FILE]".into()),
     };
     if let Err(e) = result {
         eprintln!("OxideCPU: {e}");
@@ -31,10 +38,16 @@ fn interactive() -> Result<(), String> {
     setup::claim_single_instance()?;
     ensure_driver()?;
     let (session, events, worker) = session::start()?;
+    let result = show(session, events);
+    let _ = worker.join(); // finish any write in progress
+    result
+}
+
+fn show(session: Session, events: Receiver<Event>) -> Result<(), String> {
     let mut terminal = ratatui::init();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::SetTitle("OxideCPU"));
     let result = ui::App::new(session).run(&mut terminal, events);
     ratatui::restore();
-    let _ = worker.join(); // finish any write in progress
     result
 }
 

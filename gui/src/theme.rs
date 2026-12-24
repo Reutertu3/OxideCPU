@@ -1,5 +1,5 @@
 //! The Oxide suite's look (from OxideSend's style.css), as egui colors and shapes.
-use eframe::egui::{self, epaint::Shadow, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Mesh, Pos2, Rect, Stroke, StrokeKind};
+use eframe::egui::{self, epaint::Shadow, vec2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Mesh, Pos2, Rect, Stroke, StrokeKind};
 use std::sync::Arc;
 
 pub const SURFACE: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x23);
@@ -150,18 +150,6 @@ pub fn switch(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// OxideSend's icon with the arrow turned into a gauge needle.
 pub fn icon() -> egui::IconData {
-    const N: usize = 64;
-    let mut rgba = Vec::with_capacity(N * N * 4);
-    for i in 0..N * N {
-        let p = pos2((i % N) as f32 + 0.5, (i / N) as f32 + 0.5) * (1024.0 / N as f32) - vec2(512.0, 512.0);
-        let cover = |distance: f32| (0.5 - distance / 16.0).clamp(0.0, 1.0);
-        let ring = if p.x > 0.0 && p.y < 0.0 { 0.0 } else { cover((p.to_vec2().length() - 216.0).abs() - 52.0) };
-        let along = ((p.x - p.y) / 2.0).clamp(0.0, 256.0);
-        let needle = cover((p - pos2(along, -along)).length() - 30.0);
-        let c = mix(mix(Color32::from_rgb(0x1c, 0x20, 0x3a), Color32::WHITE, ring), Color32::from_rgb(0xfd, 0x66, 0x36), needle);
-        rgba.extend([c.r(), c.g(), c.b(), 255]);
-    }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")).expect("bundled icon")
 }

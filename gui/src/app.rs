@@ -331,33 +331,10 @@ fn history(ui: &mut Ui, name: &str, unit: &str, data: &VecDeque<f32>, floor: f32
     painter.text(rect.right_top(), Align2::RIGHT_TOP, note, regular(12.0), MUTED);
 }
 
-/// Plausible readings for looking at the window without touching the CPU.
-pub fn demo_sample(t: usize) -> Sample {
-    let wave = |speed: f64, shift: usize| ((t as f64 * speed + shift as f64 * 1.7).sin() + 1.0) / 2.0;
-    let limits = |pl1, pl2| oxidecpu::limits::PowerLimits { pl1, pl2, tau: 56.0 };
-    Sample {
-        cores: (0..24).map(|i| Core {
-            efficiency: i >= 8,
-            mhz: if i < 8 { 2600.0 + 2500.0 * wave(0.2, i) } else { 1800.0 + 2000.0 * wave(0.15, i) },
-            load: 100.0 * wave(0.17, i),
-            temp: 68 + (24.0 * wave(0.1, i)) as i64,
-            volts: 1.21,
-        }).collect(),
-        pkg_temp: 72 + (18.0 * wave(0.03, 0)) as i64,
-        pkg_watts: 24.0 + 18.0 * wave(0.05, 1),
-        core_watts: 15.0 + 14.0 * wave(0.05, 1),
-        reasons: vec!["PL1"],
-        main: limits(130.0, 170.0),
-        platform: Some(limits(45.0, 60.0)),
-        temp_limit: 90,
-        ..Sample::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxidecpu::{config::Config, cpu::Cmd};
+    use oxidecpu::{config::Config, cpu::Cmd, demo::demo_sample};
     use std::sync::mpsc::channel;
 
     struct Harness {
