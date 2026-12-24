@@ -124,8 +124,7 @@ mod tests {
     #[test]
     fn rejects_unsafe_edits() {
         assert!(Config { undervolt: 500, ..Config::default() }.check().is_err());
-        let mut c = Config::default();
-        c.at_boot = Some(Limits { pl1: 1, pl2: 1, tau: 1, temp: 10 });
-        assert!(c.check().is_err());
+        let at_boot = Some(Limits { pl1: 1, pl2: 1, tau: 1, temp: 10 });
+        assert!(Config { at_boot, ..Config::default() }.check().is_err());
     }
 }

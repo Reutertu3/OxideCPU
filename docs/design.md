@@ -39,9 +39,12 @@ dials, where the far end is a limit rather than "arrived".
 
 Offsets go through the overclocking mailbox (MSR 0x150), 0 to -150 mV, never positive. Intel does not
 document it; the format comes from intel-undervolt and linux-intel-undervolt, written for older chips.
-**It has not run on real hardware yet**, only against a simulated register, so the code is defensive:
+**No undervolt has succeeded on real hardware yet.** With Memory Integrity on, the test laptop answered
+reads (0 mV on both planes) but refused a -10 mV write with completion code 1. Whether the BIOS or the
+hypervisor refused it is unknown. So the code is defensive:
 
-- Under a hypervisor (Memory Integrity, Hyper-V, WSL) no voltage command is sent at all.
+- Under a hypervisor (Memory Integrity, Hyper-V, WSL) the app sends no voltage command at all. Only the
+  ignored test `live_undervolt` does.
 - Cores (plane 0) and cache (plane 2) get the same offset, since they share a supply. That this holds
   for Raptor Lake is an assumption.
 - Every write is read back. If either plane fails, both go back to what they were.

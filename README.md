@@ -39,7 +39,7 @@ What works on the tested laptop:
 | Raising power above what Intel/Lenovo software allows | Not possible: a second limit applies, and the lower one wins |
 | Temperature limit | Can be set, but other software overwrites it within seconds unless *Keep limits applied* is on |
 | Apply at startup | Not yet tested across a restart |
-| Undervolting | Experimental, off by default, and not yet tested on hardware. Needs Memory Integrity and other Windows virtualization features off, and a BIOS that allows it |
+| Undervolting | Not working so far: a -10 mV test was refused with Memory Integrity on, and it has not been tried with it off. Experimental and off by default. Needs Memory Integrity and other Windows virtualization features off, and a BIOS that allows it |
 | BD PROCHOT, Speed Shift | Not supported |
 
 - **Other tuning tools:** ThrottleStop, Intel XTU and similar tools set the same limits. Don't use

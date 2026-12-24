@@ -402,4 +402,42 @@ mod tests {
         assert_eq!(after, power_before);
         assert!(checks.is_ok(), "limits restored, but a check failed");
     }
+
+    /// Tries -10 mV for a few seconds, then puts the voltage back. It ignores
+    /// `voltage::block_reason`, to show what the CPU really answers. Run elevated:
+    /// `cargo test live_undervolt -- --ignored --nocapture`
+    #[test]
+    #[ignore = "writes the CPU voltage on real hardware"]
+    fn live_undervolt() {
+        const MAILBOX: u64 = 0x150;
+        let msr = Module::load(MSR_MODULE).unwrap();
+        println!("blocked by Windows: {}", voltage::block_reason().is_some());
+        let raw = |what: &str, command: u64| {
+            let sent = msr.write_msr(MAILBOX, command);
+            std::thread::sleep(Duration::from_millis(5));
+            let reply = msr.read_msr(MAILBOX).map(|v| format!("{v:#018x}"));
+            println!("{what}: sent {command:#018x} -> {sent:?}, register now {reply:?}");
+        };
+        println!("register before: {:x?}", msr.read_msr(MAILBOX));
+        raw("read cores", 0x8000_0010_0000_0000);
+        raw("read cache", 0x8000_0210_0000_0000);
+
+        match voltage::read(&msr) {
+            Ok(before) => {
+                println!("offset before: {} mV ({before:x?})", voltage::offset(before));
+                let result = voltage::set(&msr, voltage::undervolted(before, 10));
+                println!("set -10 mV: {result:?}");
+                std::thread::sleep(Duration::from_secs(3));
+                println!("offset after 3 s: {:?}", voltage::read(&msr).map(voltage::offset));
+                println!("put back: {:?}", voltage::set(&msr, before));
+                println!("offset at the end: {:?}", voltage::read(&msr).map(voltage::offset));
+            }
+            Err(e) => {
+                println!("cannot read the offset: {e}");
+                raw("write cores -10 mV", 0x8000_0011_FEC0_0000);
+                raw("read cores", 0x8000_0010_0000_0000);
+                raw("write cores 0 mV", 0x8000_0011_0000_0000);
+            }
+        }
+    }
 }
