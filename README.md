@@ -58,6 +58,10 @@ What works on the tested laptop:
 
 ## Building
 
+GitHub builds and tests every push to `main` and every pull request. Signed-in users can download the
+programs from a finished run on the [Actions page](https://github.com/Reutertu3/OxideCPU/actions),
+under *Artifacts*. To build them yourself:
+
     cargo build --workspace --release
 
 The programs end up in `target\release`. With Rust's `x86_64-pc-windows-gnu` toolchain, a one-time

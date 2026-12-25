@@ -1,0 +1,71 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The toolchain the app is developed and tested with. .cargo/config.toml sets its linker.
+  RUSTUP_TOOLCHAIN: 1.101.0-x86_64-pc-windows-gnu
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy --component llvm-tools --no-self-update
+
+      - name: Set up dlltool (see README)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-gnu\bin'
+          $tools = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'tools')
+          Copy-Item "$bin\llvm-ar.exe" "$tools\dlltool.exe"
+          Add-Content $env:GITHUB_PATH $tools.FullName
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The test that writes to a real CPU is ignored unless asked for by name.
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --workspace --release --locked
+
+      # A linker problem once made the desktop app crash before main(), which no test notices.
+      - name: Check that both programs start
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in 'oxidecpu', 'oxidecpu-gui') {
+            $p = Start-Process "target\release\$name.exe" -ArgumentList '--demo' -PassThru
+            $null = $p.Handle # keeps the exit code readable
+            if ($p.WaitForExit(5000)) { throw "$name stopped early with exit code $($p.ExitCode)" }
+            Stop-Process -Id $p.Id -Force
+            "$name starts"
+          }
+
+      - name: Collect files
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist\licenses | Out-Null
+          Copy-Item target\release\oxidecpu.exe, target\release\oxidecpu-gui.exe, README.md, LICENSE dist
+          Copy-Item assets\PawnIO.Modules-COPYING.txt, gui\assets\B612-OFL.txt dist\licenses
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OxideCPU-windows-x64
+          path: dist
+          if-no-files-found: error
