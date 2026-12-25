@@ -60,8 +60,16 @@ What works on the tested laptop:
 
 GitHub builds and tests every push to `main` and every pull request. Signed-in users can download the
 programs from a finished run on the [Actions page](https://github.com/Reutertu3/OxideCPU/actions),
-under *Artifacts*. To build them yourself:
+under *Artifacts*.
 
+To publish a release, set the same `version` in `Cargo.toml` and `gui/Cargo.toml`, build once so
+`Cargo.lock` follows, commit and push, then push a matching tag. GitHub builds it and adds the
+programs to the [Releases page](https://github.com/Reutertu3/OxideCPU/releases):
+
+    git tag v0.1.0
+    git push origin v0.1.0
+
+To build the programs yourself:
     cargo build --workspace --release
 
 The programs end up in `target\release`. With Rust's `x86_64-pc-windows-gnu` toolchain, a one-time
